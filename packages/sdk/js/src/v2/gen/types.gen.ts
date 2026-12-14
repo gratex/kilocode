@@ -2485,6 +2485,7 @@ export type ProviderConfig = {
 export type McpLocalConfig = {
   type: "local"
   command: Array<string>
+  cwd?: string
   environment?: {
     [key: string]: string
   }
@@ -5051,19 +5052,32 @@ export type SessionHostAgent = {
 
 export type SessionHostCreateWorkspaceInput = {
   repository: SessionHostRepository
-  profile: SessionHostProfile
-  prompt: string
+  profile?: SessionHostProfile
+  prompt?: string
   agent: SessionHostAgent
   operationKey: string
-  messageID: string
+  messageID?: string
   organizationID?: SessionHostOrganizationId
+  additionalRepositoryIDs?: Array<number>
+  integrationID?: string
 }
 
 export type SessionHostCreateWorkspaceResult = {
   workspace: SessionHostWorkspaceIdentity
   session: SessionHostIdentity
-  messageID: string
+  messageID?: string
   replayed: boolean
+}
+
+export type SessionHostCreateConflictError = {
+  code: "creation_in_progress" | "operation_key_reuse_mismatch" | "session_create_intent_conflict"
+  message: string
+  retryable: boolean
+}
+
+export type ForbiddenError = {
+  _tag: "ForbiddenError"
+  message: string
 }
 
 export type SessionHostContinueWorkspaceInput = {
@@ -5106,15 +5120,43 @@ export type SessionHostInsufficientBalanceError = {
   retryable: boolean
 }
 
+export type SessionHostWorkspaceProfileOwner = "user" | "organization"
+
 export type SessionHostWorkspaceProfileSummary = {
   id: string
   name: string
   description: string | null
-  isDefault: boolean
+  ownerType: SessionHostWorkspaceProfileOwner
+  isPersonalDefault: boolean
+  isOrganizationDefault: boolean
 }
 
 export type SessionHostWorkspaceProfilePage = {
-  items: Array<SessionHostWorkspaceProfileSummary>
+  personalProfiles: Array<SessionHostWorkspaceProfileSummary>
+  organizationProfiles: Array<SessionHostWorkspaceProfileSummary>
+  personalDefaultProfileID: string | null
+  organizationDefaultProfileID: string | null
+  effectiveDefaultProfileID: string | null
+}
+
+export type SessionHostWorkspaceRepositoryPage = {
+  hostedAdditionalRepositoriesVersion: 1
+  integrationID: string
+  repositories: Array<{
+    id: number
+    fullName: string
+    private: boolean
+  }>
+  nextPage?: number
+}
+
+export type SessionHostWorkspaceProfileDefaultInput = {
+  id: string
+  organizationID?: SessionHostOrganizationId
+}
+
+export type SessionHostWorkspaceProfileDefaultResult = {
+  success: true
 }
 
 export type SessionHostWorkspaceComputeStatus =
@@ -5184,6 +5226,241 @@ export type SessionHostWorkspaceStatus = {
     completedRuntimeLocationCount: number
     remainingRuntimeLocationCount: number
   }
+}
+
+export type SessionHostWorkspacePullRequestState =
+  | "available"
+  | "no_pr"
+  | "signed_out"
+  | "rejected"
+  | "unreachable"
+  | "rate_limited"
+  | "unavailable"
+  | "unsupported"
+
+export type SessionHostWorkspacePullRequestSummary = {
+  url: string
+  number: number
+  state: "open" | "draft" | "merged" | "closed" | "unknown"
+  title: string | null
+  headSha: string | null
+  lastSyncedAt: string
+  review: {
+    decision: "none" | "review_required" | "approved" | "changes_requested" | null
+    available: boolean
+    pending: boolean
+  }
+  checks: {
+    total: number
+    passed: number
+    failed: number
+    pending: number
+    skipped: number
+    unknown: number
+    complete: boolean
+    available: boolean
+  }
+  conversations: {
+    unresolved: number | null
+    complete: boolean
+  }
+  mergeability: {
+    mergeable: boolean | null
+    state: string | null
+    complete: boolean
+  }
+  partial: boolean
+  unavailable: Array<"checks" | "statuses" | "reviews">
+}
+
+export type SessionHostWorkspacePullRequestRefresh = {
+  status: "refreshed" | "no_pr" | "no_integration" | "rate_limited" | "throttled" | "unavailable" | "failed"
+  retryAt: string | null
+}
+
+export type SessionHostWorkspacePullRequestResult = {
+  id: SessionHostWorkspaceIdentity
+  state: SessionHostWorkspacePullRequestState
+  pullRequest: SessionHostWorkspacePullRequestSummary | null
+  refresh?: SessionHostWorkspacePullRequestRefresh
+}
+
+export type SessionHostWorkspaceChangeRepository = {
+  path: string
+  repoFullName: string
+}
+
+export type SessionHostWorkspaceComparison = {
+  baseRef: string
+  mergeBase: string
+  head: string
+  baseRefFallback?: {
+    requested: string
+    used: string
+  }
+}
+
+export type SessionHostWorkspaceChangeStatus = "added" | "modified" | "deleted"
+
+export type SessionHostWorkspaceChangeScope = "uncommitted" | "against-base-branch"
+
+export type SessionHostWorkspaceOmissionReason =
+  | "binary"
+  | "unsupported"
+  | "invalid_utf8"
+  | "too_large"
+  | "line_limit"
+  | "budget_exhausted"
+  | "inconsistent"
+  | "capture_failed"
+
+export type SessionHostWorkspaceDiffAvailability =
+  | {
+      status: "available"
+    }
+  | {
+      status: "omitted"
+      reason: SessionHostWorkspaceOmissionReason
+    }
+
+export type SessionHostWorkspaceContentAvailability =
+  | {
+      status: "available"
+      source: "current" | "deleted-original"
+    }
+  | {
+      status: "unavailable"
+      reason: SessionHostWorkspaceOmissionReason
+    }
+
+export type SessionHostWorkspaceChangeFile = {
+  path: string
+  status: SessionHostWorkspaceChangeStatus
+  scope?: SessionHostWorkspaceChangeScope
+  additions: number
+  deletions: number
+  tracked: boolean
+  binary: boolean
+  countsComplete: boolean
+  revision: number
+  repository: SessionHostWorkspaceChangeRepository | null
+  diff: SessionHostWorkspaceDiffAvailability
+  content: SessionHostWorkspaceContentAvailability
+}
+
+export type SessionHostWorkspaceChangeComparison = {
+  repository: SessionHostWorkspaceChangeRepository | null
+  comparison: SessionHostWorkspaceComparison
+  truncated: boolean
+  files: Array<SessionHostWorkspaceChangeFile>
+}
+
+export type SessionHostWorkspaceChanges = {
+  id: SessionHostWorkspaceIdentity
+  status: "captured" | "not_captured" | "inconsistent"
+  revision: number | null
+  capturedAt: string | null
+  truncated: boolean
+  comparisons: Array<SessionHostWorkspaceChangeComparison> | null
+}
+
+export type SessionHostWorkspaceChangesRefresh = {
+  status: "refreshed" | "offline" | "failed"
+  changes: SessionHostWorkspaceChanges
+}
+
+export type SessionHostWorkspaceFileRecord = {
+  schemaVersion: 1
+  revision: number
+  path: string
+  scope?: SessionHostWorkspaceChangeScope
+  diff:
+    | {
+        status: "available"
+        patch: string
+      }
+    | {
+        status: "omitted"
+        reason: SessionHostWorkspaceOmissionReason
+      }
+  content:
+    | {
+        status: "available"
+        source: "current" | "deleted-original"
+        text: string
+      }
+    | {
+        status: "unavailable"
+        reason: SessionHostWorkspaceOmissionReason
+      }
+}
+
+export type SessionHostWorkspaceChangeFileResult = {
+  status: "available" | "omitted" | "not_captured" | "no_longer_listed" | "stale"
+  file: SessionHostWorkspaceFileRecord | null
+  capturedAt: string | null
+  comparison: SessionHostWorkspaceComparison | null
+  currentRevision: number | null
+}
+
+export type SessionHostWorkspacePullRequestReason =
+  | "no_pull_request"
+  | "pull_request_not_found"
+  | "head_ref_mismatch"
+  | "repository_mismatch"
+  | "installation_unavailable"
+  | "connected_user_required"
+  | "github_access_denied"
+  | "github_rate_limited"
+  | "github_unavailable"
+  | "pull_request_changed"
+  | "unsupported_repository"
+
+export type SessionHostWorkspacePullRequestDiffIdentity = {
+  number: number
+  url: string
+  state: "open" | "closed"
+  draft: boolean
+  headSha: string
+  baseRef: string
+  repository: SessionHostWorkspaceChangeRepository
+  cacheStale: boolean
+}
+
+export type SessionHostWorkspacePullRequestDiffFile = {
+  path: string
+  previousPath: string | null
+  status: "added" | "removed" | "modified" | "renamed" | "copied" | "changed" | "unchanged"
+  additions: number
+  deletions: number
+  patchAvailable: boolean
+}
+
+export type SessionHostWorkspacePullRequestDiff = {
+  id: SessionHostWorkspaceIdentity
+  status: "linked" | "stale" | "not_linked" | "unverified" | "credential_required" | "unavailable" | "not_github"
+  reason: SessionHostWorkspacePullRequestReason | null
+  pullRequest: SessionHostWorkspacePullRequestDiffIdentity | null
+  truncated: boolean
+  files: Array<SessionHostWorkspacePullRequestDiffFile>
+}
+
+export type SessionHostWorkspacePullRequestDiffFileResult = {
+  status:
+    | "available"
+    | "omitted"
+    | "not_listed"
+    | "stale"
+    | "not_linked"
+    | "unverified"
+    | "credential_required"
+    | "unavailable"
+    | "not_github"
+  path: string
+  reason: SessionHostWorkspacePullRequestReason | null
+  omissionReason: "provider_omitted" | null
+  headSha: string | null
+  patch: string | null
 }
 
 export type SessionHostDeleteWorkspaceResult = {
@@ -5324,6 +5601,12 @@ export type SessionMessagesResponse = {
 export type ProviderNotFoundError = {
   _tag: "ProviderNotFoundError"
   providerID: string
+  message: string
+}
+
+export type AttemptNotFoundError = {
+  _tag: "AttemptNotFoundError"
+  attemptID: string
   message: string
 }
 
@@ -5511,11 +5794,6 @@ export type V2Event =
   | SessionHostContinuation
 
 export type V2EventStream = string
-
-export type ForbiddenError = {
-  _tag: "ForbiddenError"
-  message: string
-}
 
 export type ProjectCopyError = {
   name: "ProjectCopyError"
@@ -8820,6 +9098,16 @@ export type IntegrationAttemptStatus =
         created: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
         expires: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
       }
+    }
+  | {
+      status: "cancelled"
+      time: {
+        created: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+        expires: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+      }
+    }
+  | {
+      status: "unknown"
     }
 
 export type PermissionV2Request = {
@@ -13775,6 +14063,7 @@ export type PermissionSaveAlwaysRulesData = {
   body?: {
     approvedAlways?: Array<string>
     deniedAlways?: Array<string>
+    removedAlways?: Array<string>
   }
   path: {
     requestID: string
@@ -17080,55 +17369,6 @@ export type KiloFimResponses = {
 
 export type KiloFimResponse = KiloFimResponses[keyof KiloFimResponses]
 
-export type KiloEditData = {
-  body?: {
-    provider?: string
-    model?: string
-    maxTokens?: number
-    currentFilePath: string
-    currentFileContent: string
-    cursorLine: number
-    cursorCharacter: number
-    editableRegionStartLine: number
-    editableRegionEndLine: number
-    recentlyViewedSnippets: Array<{
-      filepath: string
-      content: string
-    }>
-    editDiffHistory: Array<string>
-  }
-  path?: never
-  query?: {
-    directory?: string
-    workspace?: string
-  }
-  url: "/kilo/edit"
-}
-
-export type KiloEditErrors = {
-  /**
-   * BadRequest | InvalidRequestError
-   */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
-}
-
-export type KiloEditError = KiloEditErrors[keyof KiloEditErrors]
-
-export type KiloEditResponses = {
-  /**
-   * Next Edit completion
-   */
-  200: {
-    content: string
-    usage?: {
-      prompt_tokens?: number
-      completion_tokens?: number
-    }
-  }
-}
-
-export type KiloEditResponse = KiloEditResponses[keyof KiloEditResponses]
-
 export type KiloAudioTranscriptionsData = {
   body?: {
     model: string
@@ -19449,13 +19689,17 @@ export type SessionHostCreateWorkspaceErrors = {
    */
   402: SessionHostPaymentRequiredError
   /**
+   * ForbiddenError
+   */
+  403: ForbiddenError
+  /**
    * NotFoundError
    */
   404: NotFoundError
   /**
-   * ConflictError
+   * ConflictError | SessionHostCreateConflictError
    */
-  409: ConflictError
+  409: ConflictError | SessionHostCreateConflictError
   /**
    * UpstreamError
    */
@@ -19573,6 +19817,160 @@ export type SessionHostListWorkspaceProfilesResponses = {
 
 export type SessionHostListWorkspaceProfilesResponse =
   SessionHostListWorkspaceProfilesResponses[keyof SessionHostListWorkspaceProfilesResponses]
+
+export type SessionHostListWorkspaceRepositoriesData = {
+  body?: never
+  path?: never
+  query: {
+    organizationID: string
+    primaryRepo: string
+    integrationID?: string
+    page?: string
+  }
+  url: "/kilocode/session-host/workspace/repositories"
+}
+
+export type SessionHostListWorkspaceRepositoriesErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * ForbiddenError
+   */
+  403: ForbiddenError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostListWorkspaceRepositoriesError =
+  SessionHostListWorkspaceRepositoriesErrors[keyof SessionHostListWorkspaceRepositoriesErrors]
+
+export type SessionHostListWorkspaceRepositoriesResponses = {
+  /**
+   * Eligible additional repositories
+   */
+  200: SessionHostWorkspaceRepositoryPage
+}
+
+export type SessionHostListWorkspaceRepositoriesResponse =
+  SessionHostListWorkspaceRepositoriesResponses[keyof SessionHostListWorkspaceRepositoriesResponses]
+
+export type SessionHostSetWorkspacePersonalDefaultProfileData = {
+  body?: SessionHostWorkspaceProfileDefaultInput
+  path?: never
+  query?: never
+  url: "/kilocode/session-host/workspace/profiles/personal-default"
+}
+
+export type SessionHostSetWorkspacePersonalDefaultProfileErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostSetWorkspacePersonalDefaultProfileError =
+  SessionHostSetWorkspacePersonalDefaultProfileErrors[keyof SessionHostSetWorkspacePersonalDefaultProfileErrors]
+
+export type SessionHostSetWorkspacePersonalDefaultProfileResponses = {
+  /**
+   * Personal default profile set
+   */
+  200: SessionHostWorkspaceProfileDefaultResult
+}
+
+export type SessionHostSetWorkspacePersonalDefaultProfileResponse =
+  SessionHostSetWorkspacePersonalDefaultProfileResponses[keyof SessionHostSetWorkspacePersonalDefaultProfileResponses]
+
+export type SessionHostClearWorkspacePersonalDefaultProfileData = {
+  body?: never
+  path: {
+    profileID: string
+  }
+  query?: {
+    organizationID?: SessionHostOrganizationId
+  }
+  url: "/kilocode/session-host/workspace/profiles/personal-default/{profileID}"
+}
+
+export type SessionHostClearWorkspacePersonalDefaultProfileErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostClearWorkspacePersonalDefaultProfileError =
+  SessionHostClearWorkspacePersonalDefaultProfileErrors[keyof SessionHostClearWorkspacePersonalDefaultProfileErrors]
+
+export type SessionHostClearWorkspacePersonalDefaultProfileResponses = {
+  /**
+   * Personal default profile cleared
+   */
+  200: SessionHostWorkspaceProfileDefaultResult
+}
+
+export type SessionHostClearWorkspacePersonalDefaultProfileResponse =
+  SessionHostClearWorkspacePersonalDefaultProfileResponses[keyof SessionHostClearWorkspacePersonalDefaultProfileResponses]
 
 export type SessionHostDeleteWorkspaceData = {
   body?: never
@@ -19728,6 +20126,375 @@ export type SessionHostGetWorkspaceStatusResponses = {
 
 export type SessionHostGetWorkspaceStatusResponse =
   SessionHostGetWorkspaceStatusResponses[keyof SessionHostGetWorkspaceStatusResponses]
+
+export type SessionHostGetWorkspacePullRequestData = {
+  body?: never
+  path: {
+    providerID: SessionHostProviderId
+    workspaceID: SessionHostWorkspaceId
+  }
+  query?: {
+    organizationID?: SessionHostOrganizationId
+  }
+  url: "/kilocode/session-host/workspace/{providerID}/{workspaceID}/pull-request"
+}
+
+export type SessionHostGetWorkspacePullRequestErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostGetWorkspacePullRequestError =
+  SessionHostGetWorkspacePullRequestErrors[keyof SessionHostGetWorkspacePullRequestErrors]
+
+export type SessionHostGetWorkspacePullRequestResponses = {
+  /**
+   * Hosted workspace PR observation
+   */
+  200: SessionHostWorkspacePullRequestResult
+}
+
+export type SessionHostGetWorkspacePullRequestResponse =
+  SessionHostGetWorkspacePullRequestResponses[keyof SessionHostGetWorkspacePullRequestResponses]
+
+export type SessionHostRefreshWorkspacePullRequestData = {
+  body?: never
+  path: {
+    providerID: SessionHostProviderId
+    workspaceID: SessionHostWorkspaceId
+  }
+  query?: {
+    organizationID?: SessionHostOrganizationId
+  }
+  url: "/kilocode/session-host/workspace/{providerID}/{workspaceID}/pull-request/refresh"
+}
+
+export type SessionHostRefreshWorkspacePullRequestErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostRefreshWorkspacePullRequestError =
+  SessionHostRefreshWorkspacePullRequestErrors[keyof SessionHostRefreshWorkspacePullRequestErrors]
+
+export type SessionHostRefreshWorkspacePullRequestResponses = {
+  /**
+   * Hosted workspace PR refresh observation
+   */
+  200: SessionHostWorkspacePullRequestResult
+}
+
+export type SessionHostRefreshWorkspacePullRequestResponse =
+  SessionHostRefreshWorkspacePullRequestResponses[keyof SessionHostRefreshWorkspacePullRequestResponses]
+
+export type SessionHostGetWorkspaceChangesData = {
+  body?: never
+  path: {
+    providerID: SessionHostProviderId
+    workspaceID: SessionHostWorkspaceId
+  }
+  query?: {
+    organizationID?: SessionHostOrganizationId
+  }
+  url: "/kilocode/session-host/workspace/{providerID}/{workspaceID}/changes"
+}
+
+export type SessionHostGetWorkspaceChangesErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostGetWorkspaceChangesError =
+  SessionHostGetWorkspaceChangesErrors[keyof SessionHostGetWorkspaceChangesErrors]
+
+export type SessionHostGetWorkspaceChangesResponses = {
+  /**
+   * Saved hosted workspace changes
+   */
+  200: SessionHostWorkspaceChanges
+}
+
+export type SessionHostGetWorkspaceChangesResponse =
+  SessionHostGetWorkspaceChangesResponses[keyof SessionHostGetWorkspaceChangesResponses]
+
+export type SessionHostRefreshWorkspaceChangesData = {
+  body?: never
+  path: {
+    providerID: SessionHostProviderId
+    workspaceID: SessionHostWorkspaceId
+  }
+  query?: {
+    organizationID?: SessionHostOrganizationId
+  }
+  url: "/kilocode/session-host/workspace/{providerID}/{workspaceID}/changes/refresh"
+}
+
+export type SessionHostRefreshWorkspaceChangesErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostRefreshWorkspaceChangesError =
+  SessionHostRefreshWorkspaceChangesErrors[keyof SessionHostRefreshWorkspaceChangesErrors]
+
+export type SessionHostRefreshWorkspaceChangesResponses = {
+  /**
+   * Refreshed hosted workspace changes
+   */
+  200: SessionHostWorkspaceChangesRefresh
+}
+
+export type SessionHostRefreshWorkspaceChangesResponse =
+  SessionHostRefreshWorkspaceChangesResponses[keyof SessionHostRefreshWorkspaceChangesResponses]
+
+export type SessionHostGetWorkspaceChangeFileData = {
+  body?: never
+  path: {
+    providerID: SessionHostProviderId
+    workspaceID: SessionHostWorkspaceId
+  }
+  query: {
+    path: string
+    scope?: SessionHostWorkspaceChangeScope
+    expectedRevision: string
+    organizationID?: SessionHostOrganizationId
+  }
+  url: "/kilocode/session-host/workspace/{providerID}/{workspaceID}/changes/file"
+}
+
+export type SessionHostGetWorkspaceChangeFileErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostGetWorkspaceChangeFileError =
+  SessionHostGetWorkspaceChangeFileErrors[keyof SessionHostGetWorkspaceChangeFileErrors]
+
+export type SessionHostGetWorkspaceChangeFileResponses = {
+  /**
+   * Hosted workspace file
+   */
+  200: SessionHostWorkspaceChangeFileResult
+}
+
+export type SessionHostGetWorkspaceChangeFileResponse =
+  SessionHostGetWorkspaceChangeFileResponses[keyof SessionHostGetWorkspaceChangeFileResponses]
+
+export type SessionHostGetWorkspacePullRequestDiffData = {
+  body?: never
+  path: {
+    providerID: SessionHostProviderId
+    workspaceID: SessionHostWorkspaceId
+  }
+  query?: {
+    organizationID?: SessionHostOrganizationId
+  }
+  url: "/kilocode/session-host/workspace/{providerID}/{workspaceID}/pull-request-diff"
+}
+
+export type SessionHostGetWorkspacePullRequestDiffErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostGetWorkspacePullRequestDiffError =
+  SessionHostGetWorkspacePullRequestDiffErrors[keyof SessionHostGetWorkspacePullRequestDiffErrors]
+
+export type SessionHostGetWorkspacePullRequestDiffResponses = {
+  /**
+   * Hosted workspace pull request diff
+   */
+  200: SessionHostWorkspacePullRequestDiff
+}
+
+export type SessionHostGetWorkspacePullRequestDiffResponse =
+  SessionHostGetWorkspacePullRequestDiffResponses[keyof SessionHostGetWorkspacePullRequestDiffResponses]
+
+export type SessionHostGetWorkspacePullRequestDiffFileData = {
+  body?: never
+  path: {
+    providerID: SessionHostProviderId
+    workspaceID: SessionHostWorkspaceId
+  }
+  query: {
+    path: string
+    expectedHeadSha: string
+    organizationID?: SessionHostOrganizationId
+  }
+  url: "/kilocode/session-host/workspace/{providerID}/{workspaceID}/pull-request-diff/file"
+}
+
+export type SessionHostGetWorkspacePullRequestDiffFileErrors = {
+  /**
+   * InvalidRequestError
+   */
+  400: InvalidRequestError
+  /**
+   * SessionHostPaymentRequiredError
+   */
+  402: SessionHostPaymentRequiredError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
+  /**
+   * UpstreamError
+   */
+  502: UpstreamError
+  /**
+   * ServiceUnavailableError
+   */
+  503: ServiceUnavailableError
+}
+
+export type SessionHostGetWorkspacePullRequestDiffFileError =
+  SessionHostGetWorkspacePullRequestDiffFileErrors[keyof SessionHostGetWorkspacePullRequestDiffFileErrors]
+
+export type SessionHostGetWorkspacePullRequestDiffFileResponses = {
+  /**
+   * Hosted workspace pull request file
+   */
+  200: SessionHostWorkspacePullRequestDiffFileResult
+}
+
+export type SessionHostGetWorkspacePullRequestDiffFileResponse =
+  SessionHostGetWorkspacePullRequestDiffFileResponses[keyof SessionHostGetWorkspacePullRequestDiffFileResponses]
 
 export type SessionHostListWorkspaceSessionsData = {
   body?: never
@@ -20304,6 +21071,68 @@ export type TelemetrySetEnabledResponses = {
 }
 
 export type TelemetrySetEnabledResponse = TelemetrySetEnabledResponses[keyof TelemetrySetEnabledResponses]
+
+export type TelemetryLevelData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/telemetry/level"
+}
+
+export type TelemetryLevelErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type TelemetryLevelError = TelemetryLevelErrors[keyof TelemetryLevelErrors]
+
+export type TelemetryLevelResponses = {
+  /**
+   * Effective telemetry level
+   */
+  200: {
+    enabled: boolean
+  }
+}
+
+export type TelemetryLevelResponse = TelemetryLevelResponses[keyof TelemetryLevelResponses]
+
+export type TelemetrySetLevelData = {
+  body?: {
+    enabled: boolean
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/telemetry/level"
+}
+
+export type TelemetrySetLevelErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type TelemetrySetLevelError = TelemetrySetLevelErrors[keyof TelemetrySetLevelErrors]
+
+export type TelemetrySetLevelResponses = {
+  /**
+   * Effective telemetry level after saving the preference
+   */
+  200: {
+    enabled: boolean
+  }
+}
+
+export type TelemetrySetLevelResponse = TelemetrySetLevelResponses[keyof TelemetrySetLevelResponses]
 
 export type MemoryStatusData = {
   body?: never
@@ -22154,6 +22983,14 @@ export type V2IntegrationAttemptCompleteErrors = {
    * UnauthorizedError
    */
   401: UnauthorizedError
+  /**
+   * AttemptNotFoundError
+   */
+  404: AttemptNotFoundError
+  /**
+   * ConflictError
+   */
+  409: ConflictError
 }
 
 export type V2IntegrationAttemptCompleteError =

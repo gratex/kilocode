@@ -9,3 +9,7 @@ playwright-report/
 # Deleted in a finally on success; left behind if a run is aborted (^C).
 .browser-proxy-*/
 .browser-network-*/
+# Bundles the unit-test harnesses write into the package root. The tracked config
+# file shares the dot-dash shape, so it is re-included.
+.*-*.mjs
+!.vscode-test.mjs

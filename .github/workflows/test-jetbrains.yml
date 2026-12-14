@@ -38,6 +38,9 @@ jobs:
               - '!packages/opencode/**'
               - '!packages/kilo-vscode/**'
               - '!packages/kilo-docs/**'
+              # The plugin generates its Kotlin client from the pinned released
+              # CLI and does not consume the TypeScript SDK package. # kilocode_change
+              - '!packages/sdk/**'
 
   unit:
     name: jetbrains
@@ -70,7 +73,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
-          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+          cache-disabled: true # runs with the caller's checks: write
 
       - name: Run JetBrains unit tests
         run: bun script/test-ci.ts
