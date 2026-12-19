@@ -21,8 +21,8 @@ No credits are included with a Teams or Enterprise plan purchase.
 
 ## What You Get from Kilo Teams
 
-- **Zero markup** on AI provider costs - pay exactly what providers charge
-- **No rate limiting** or quality degradation during peak usage
+- **No inference markup** - model usage is charged at provider rates
+- **Shared credits** - members draw from the [team's balance](/docs/gateway/usage-and-billing#organization-accounts)
 - **Centralized billing** - one invoice for your whole team
 - **Complete transparency** - see every request, cost, and usage pattern
 - **Team management** - roles, permissions, and usage controls

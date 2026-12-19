@@ -1,4 +1,6 @@
 import { expect, test } from "bun:test"
+import { mkdir } from "node:fs/promises"
+import path from "node:path"
 import { IndexingWorker } from "../../src/kilocode/indexing-worker-client"
 import { tmpdir } from "../fixture/fixture"
 
@@ -50,6 +52,122 @@ test("routes multiple directories through the shared indexing worker", async () 
     expect(statuses.map((status) => status.state)).toEqual(["Disabled", "Disabled"])
   } finally {
     await Promise.all([left.dispose(), right.dispose()])
+  }
+
+  expect(failures).toEqual([])
+})
+
+test("pools workers by both directory and root", async () => {
+  await using tmp = await tmpdir()
+  await using root = await tmpdir()
+  const failures: unknown[] = []
+  const hooks: IndexingWorker.Hooks = {
+    status() {},
+    telemetry() {},
+    warning() {},
+    log() {},
+    failure(err) {
+      failures.push(err)
+    },
+  }
+  const first = IndexingWorker.create(tmp.path, tmp.path, hooks)
+  const again = IndexingWorker.create(tmp.path, tmp.path, hooks)
+  const second = IndexingWorker.create(tmp.path, root.path, hooks)
+
+  try {
+    expect(again).toBe(first)
+    expect(second).not.toBe(first)
+    const statuses = await Promise.all([
+      first.init({ enabled: false, embedderProvider: "openai" }),
+      second.init({ enabled: false, embedderProvider: "openai" }),
+    ])
+    expect(statuses.map((status) => status.state)).toEqual(["Disabled", "Disabled"])
+  } finally {
+    await Promise.all([first.dispose(), second.dispose()])
+  }
+
+  expect(failures).toEqual([])
+})
+
+test("waits for the primary index instead of scanning a worktree independently", async () => {
+  await using tmp = await tmpdir()
+  const main = path.join(tmp.path, "main")
+  const worktree = path.join(tmp.path, "worktree")
+  await mkdir(main)
+  await mkdir(worktree)
+  await Bun.write(path.join(worktree, "file.ts"), "export function value() { return 1 }\n")
+
+  const requests: string[] = []
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      requests.push(new URL(req.url).pathname)
+      const body = (await req.json()) as { input: string | string[] }
+      const input = Array.isArray(body.input) ? body.input : [body.input]
+      return Response.json({
+        object: "list",
+        model: "fixture-model",
+        data: input.map((_, index) => ({ object: "embedding", index, embedding: [0.1, 0.2, 0.3] })),
+        usage: { prompt_tokens: 1, total_tokens: 1 },
+      })
+    },
+  })
+  const failures: unknown[] = []
+  let approved = false
+  const entered = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  let hold = false
+  const engine = IndexingWorker.create(worktree, tmp.path, {
+    status() {},
+    telemetry() {},
+    warning() {},
+    log() {},
+    failure(err) {
+      failures.push(err)
+    },
+    transport: {
+      async beforeEmbedding() {
+        if (!approved) throw new Error("Embedding credentials blocked")
+        if (hold) {
+          entered.resolve()
+          await release.promise
+        }
+      },
+    },
+  })
+
+  try {
+    const config = {
+      enabled: true,
+      embedderProvider: "openai-compatible",
+      vectorStoreProvider: "lancedb",
+      modelId: "fixture-model",
+      modelDimension: 3,
+      openAiCompatibleBaseUrl: `http://127.0.0.1:${server.port}/v1`,
+    } as const
+    const err = await engine.init(config, main).catch((err: unknown) => err)
+    expect(err).toEqual(new Error("Embedding credentials blocked"))
+    expect(requests).toEqual([])
+    approved = true
+    const status = await engine.init(config, main)
+
+    expect(status.state).toBe("Standby")
+    expect(status.message).toContain("primary worktree index")
+    expect(requests).toEqual(["/v1/embeddings"])
+
+    hold = true
+    const retired = engine.init(config, main).catch((err: unknown) => err)
+    await entered.promise
+    const disposing = engine.dispose()
+    release.resolve()
+    expect(await retired).toEqual(new Error("Indexing configuration is no longer current."))
+    await disposing
+    expect(requests).toEqual(["/v1/embeddings"])
+  } finally {
+    release.resolve()
+    await engine.dispose()
+    server.stop(true)
   }
 
   expect(failures).toEqual([])

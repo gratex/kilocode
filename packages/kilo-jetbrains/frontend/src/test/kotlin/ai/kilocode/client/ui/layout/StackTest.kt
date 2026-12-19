@@ -107,6 +107,34 @@ class StackTest : BasePlatformTestCase() {
         assertEquals(10 x 5, stack.preferredSize)
     }
 
+    fun `test space setter re derives the base gap without recreating children`() {
+        val a = child(pref = 10 x 5)
+        val b = child(pref = 20 x 7)
+        val stack = Stack.vertical(gap = 3).apply {
+            next(a)
+            next(b)
+        }
+
+        stack.setBounds(0, 0, 100, 50)
+        stack.doLayout()
+        assertBounds(0, 8, 100, 7, b)
+
+        // A DPI-derived gap (see ai.kilocode.client.ui.UiStyle.Gap) is only known at construction
+        // time; an IDE zoom must be able to widen it later on the same retained Stack instance.
+        stack.space = 11
+        stack.doLayout()
+
+        assertSame(a, stack.getComponent(0))
+        assertSame(b, stack.getComponent(1))
+        assertBounds(0, 16, 100, 7, b)
+    }
+
+    fun `test space getter reflects the constructor gap`() {
+        val stack = Stack.horizontal(gap = 9)
+
+        assertEquals(9, stack.space)
+    }
+
     fun `test removeAll clears explicit gaps`() {
         val a = child(pref = 10 x 5)
         val b = child(pref = 20 x 7)
@@ -344,6 +372,26 @@ class StackTest : BasePlatformTestCase() {
         assertBounds(0, 0, 20, 50, a)
         assertBounds(23, 0, 20, 50, b)
         assertBounds(45, 0, 0, 50, c)
+    }
+
+    fun `test fit horizontal shrinks the middle item before clipping trailing controls`() {
+        val left = child(pref = 10 x 5)
+        val middle = child(min = 8 x 5, pref = 60 x 5)
+        val right = child(pref = 20 x 5)
+        val stack = Stack.fitHorizontal(gap = 3, shrink = middle).next(left).next(middle).next(right)
+
+        stack.setSize(70, 20)
+        stack.doLayout()
+        assertBounds(13, 0, 34, 20, middle)
+        assertBounds(50, 0, 20, 20, right)
+
+        right.isVisible = false
+        stack.doLayout()
+        assertBounds(13, 0, 57, 20, middle)
+
+        stack.setSize(100, 20)
+        stack.doLayout()
+        assertBounds(13, 0, 60, 20, middle)
     }
 
     fun `test vertical measures preferred height after width probe`() {

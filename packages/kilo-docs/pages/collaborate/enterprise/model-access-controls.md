@@ -9,9 +9,9 @@ description: "Control which AI models your team can access"
 This is an **Enterprise-only** feature. Organizations on other plans have unrestricted access to all models and providers.
 {% /callout %}
 
-**Model Access Controls** let organization owners block specific AI models or providers for all team members. The system uses a **blocklist** approach: everything is allowed by default, and admins explicitly block what should not be accessible.
+**Model Access Controls** let organization owners and admins block specific AI models or providers for all team members. The system uses a **blocklist** approach: everything is allowed by default, and admins explicitly block what should not be accessible.
 
-This means newly added models and providers are automatically available to your team without any manual action required.
+By default, newly added models and providers are automatically available to your team without any manual action required. You can change this behavior on the **Advanced policies** tab.
 
 ## How It Works
 
@@ -20,12 +20,14 @@ This means newly added models and providers are automatically available to your 
 | No blocks configured | All models and providers are available (default) |
 | Provider blocked | All current and future models from that provider are unavailable |
 | Specific model blocked | Only that model is unavailable; other models from the same provider remain accessible |
+| **Enable new models by default** on | New models from enabled providers are enabled automatically |
+| **Enable new models by default** off | Newly added models stay disabled until an owner or admin enables them on the **Models** tab; existing enabled models remain enabled |
 
 ## Managing Model Access
 
 Navigate to your organization's **Providers & Models** page to configure access controls.
 
-The page has two tabs:
+The page has four tabs, in order: **Models**, **Providers**, **Auto routing**, and **Advanced policies**.
 
 ### Models Tab
 
@@ -33,7 +35,7 @@ Lists all available models across all providers. For each model you can:
 
 - Toggle access on or off
 - Search by model name, ID, or provider
-- Filter to show only currently allowed models
+- Filter with **Show enabled only** to show only currently allowed models
 
 ### Providers Tab
 
@@ -45,9 +47,82 @@ Lists all providers. For each provider you can:
 
 When you toggle a provider off, all models it offers become unavailable to team members. Re-enabling the provider restores access to all its models.
 
+### Auto routing Tab
+
+The **Auto routing** tab contains two cards: **Platform routing mode** and **Custom routers**.
+
+- **Platform routing mode** controls how `kilo-auto/efficient` and `kilo-auto/frontier` are routed.
+- **Custom routers** (`kilo-auto/custom/org/<slug>`) hold pools of model and thinking-variant pairs.
+
+Each card saves its own changes independently. Owners, admins, and billing managers can edit these settings; members see a read-only view. See [Platform routing mode](/docs/code-with-ai/agents/auto-model#platform-routing-mode) and [Custom routers](/docs/code-with-ai/agents/auto-model#custom-routers) for how each setting is applied and routed.
+
+### Advanced policies Tab
+
+The **Advanced policies** tab contains the **New models** and **Request routing** cards. Owners and admins can edit these settings; members see a read-only view. Changes save immediately when you change them.
+
+#### New models
+
+The **New models** card has an **Enable new models by default** toggle.
+
+- When it is on, new models from enabled providers are enabled automatically.
+- When you turn it off, newly added models stay disabled until an owner or admin enables them on the **Models** tab. Each new model is recorded in the audit log, and existing enabled models remain enabled.
+
+#### Request routing
+
+The **Request routing** card controls where requests are routed and how OpenRouter is used.
+
+- **Inference region** selects where inference requests are routed: **Global**, **United States**, **European Union**, **Australia**, or **Japan**.
+- **Allow OpenRouter** controls whether requests can be routed through OpenRouter using Kilo credits. Selecting a specific inference region automatically disables **Allow OpenRouter**.
+- To route through OpenRouter with your organization's own OpenRouter key, add that key as a BYOK provider. Requests that use your own provider keys (BYOK) are exempt from these routing rules.
+- Routing through OpenRouter is required for these features:
+  - Voice transcription
+  - Per-request spending limits
+  - Audio inputs (`input_audio`) in Chat Completions and Responses
+  - Video inputs (`video_url`) in Chat Completions
+
+### Model and provider details dialogs
+
+Select a model or provider to open its details dialog. The listing table includes a **Regions** column with inference-region flags such as US, EU, AU, and JP; a listing without region data shows a dash. Listings that require OpenRouter carry an **OpenRouter required** tag.
+
+A provider's details dialog lists that provider's models with a **Model allowed** checkbox for each. **Select all** and **Deselect all** above the list allow or deny every model the dialog lists in one action. The change goes into the same unsaved draft as the per-model checkboxes and applies only after you save. The controls are unavailable when you do not have permission to edit.
+
+### Bulk actions
+
+The **Models** and **Providers** tabs share a toolbar that combines **Search**, **Show enabled only**, and bulk actions.
+
+- **Show enabled only** filters the list without changing access.
+- **Enable all shown (N)** and **Disable all shown (N)** apply to every entry currently shown, where **N** is the number of entries the action will change. Unavailable entries and entries already in the target state are skipped, and entries you filter out keep their existing state.
+- The actions are disabled when there is nothing to change or when you do not have permission to edit.
+
+Bulk actions are useful for onboarding a whole provider at once or blocking a group of models that share a data policy. As with single toggles, save your changes to apply them.
+
 ### Saving Changes
 
-A status bar appears at the bottom of the page whenever you have unsaved changes. Click **Save** to apply your changes, or **Cancel** to discard them. Changes take effect immediately for all team members once saved.
+A status bar appears at the bottom of the page whenever you have unsaved changes on the **Models** or **Providers** tab. Click **Save** to apply your changes, or **Cancel** to discard them. Changes take effect immediately for all team members once saved.
+
+The **Auto routing** and **Advanced policies** tabs save their changes directly and do not use the bottom status bar.
+
+## Virtual models
+
+Some catalog models do not have a provider of their own. They are still listed on the **Providers & Models** page and follow the same controls as any other model:
+
+- **Latest aliases**, such as `~anthropic/claude-sonnet-latest`, appear under every provider that serves the standard model they point to, and use that provider's pricing and data policy. Access, routing, and data-collection rules treat an alias like its target model.
+- **Routers and other provider-less models**, such as `openrouter/auto` or `typesafe/jev-router`, appear under a **Virtual** provider. A router picks a real provider per request, so its price shows as **Varies** instead of a fixed number; free routers are marked as potentially training on data.
+
+Provider controls also decide how a router is routed:
+
+- When your allowed providers include **Virtual**, a router can use the real providers on that same list. If the list has no real provider, the router is denied.
+- With no provider allow list configured, routers are unrestricted, like any other model.
+- **Virtual** is a Kilo-only slug and is never sent upstream; Kilo routes router requests to a real provider.
+
+## Model pricing
+
+The model and provider detail dialogs show the list price for each model in the **In** and **Out** columns, per million tokens. No struck-through discount is displayed.
+
+- Transcription models show a per-unit rate, such as per hour (`/hour`) or per second (`/second`), with **Out** shown as a dash.
+- Some models show **Free** instead of a numeric price.
+- Routers and other models with variable pricing show **Varies**.
+- Offerings available only through your own provider key show **Billed by provider**.
 
 ## Filtering Options
 
@@ -56,10 +131,10 @@ Use filters to find the models or providers you want to block:
 | Filter | Tab | Description |
 |---|---|---|
 | **Search** | Models & Providers | Filter by name, ID, or provider slug |
-| **Enabled only** | Models & Providers | Show only currently allowed items |
+| **Show enabled only** | Models & Providers | Show only currently allowed items |
 | **Trains on data** | Providers | Filter by whether the provider trains on user prompts |
 | **Retains prompts** | Providers | Filter by whether the provider retains user prompts |
-| **Location** | Providers | Filter by provider headquarters or datacenter country |
+| **Provider location** | Providers | Filter by provider headquarters or datacenter country |
 
 ## Example Use Cases
 
@@ -71,7 +146,9 @@ Use filters to find the models or providers you want to block:
 
 ## Notes
 
-- Only **Owners** can modify model access controls.
+- **Owners** and **Admins** can modify model access controls on the **Models**, **Providers**, and **Advanced policies** tabs.
+- **Owners**, **Admins**, and **Billing Managers** can edit **Auto routing** settings. **Members** have read-only access.
 - Individual users cannot override organization-level restrictions.
 - Blocking a provider blocks all its models, including models added by that provider in the future.
 - Unblocking a provider immediately restores access to all its models.
+- To grant models to specific sets of members instead of the whole organization, use [Groups](/docs/collaborate/enterprise/groups). These organization-wide controls remain a hard ceiling that group grants cannot exceed.

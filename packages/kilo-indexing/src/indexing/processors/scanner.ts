@@ -1,4 +1,3 @@
-import type { Ignore } from "ignore"
 import { stat, readFile } from "fs/promises"
 import path from "path"
 import { glob } from "glob"
@@ -27,7 +26,10 @@ import {
 import { FileIgnore } from "../../file/ignore"
 import { Log } from "../../util/log"
 import { sanitizeErrorMessage } from "../shared/validation-helpers"
+import { EmbeddingProblem } from "../shared/embedding-problem"
 import type { IndexingTelemetryMeta, IndexingTelemetryMode, IndexingTelemetryReporter } from "../interfaces/telemetry"
+import type { IgnoreMatcher } from "../shared/load-ignore"
+import { isBinary } from "../shared/is-binary"
 
 const log = Log.create({ service: "indexing-scanner" })
 
@@ -35,20 +37,23 @@ export class DirectoryScanner implements IDirectoryScanner {
   private _cancelled = false
   private batchSegmentThreshold: number
   private maxBatchRetries: number
+  private readonly extensions: ReadonlySet<string>
 
   constructor(
     private readonly embedder: IEmbedder,
     private readonly vectorStore: IVectorStore,
     private readonly codeParser: ICodeParser,
     private readonly cacheManager: CacheManager,
-    private readonly ignoreInstance: Ignore,
+    private readonly ignoreInstance: IgnoreMatcher,
     batchSegmentThreshold?: number,
     maxBatchRetries?: number,
     private readonly onTelemetry?: IndexingTelemetryReporter,
     private readonly telemetryMeta?: IndexingTelemetryMeta,
+    extensions: readonly string[] = scannerExtensions,
   ) {
     this.batchSegmentThreshold = batchSegmentThreshold ?? BATCH_SEGMENT_THRESHOLD
     this.maxBatchRetries = maxBatchRetries ?? MAX_BATCH_RETRIES
+    this.extensions = new Set(extensions)
   }
 
   private emitFileCount(mode: IndexingTelemetryMode, discovered: number, candidate: number): void {
@@ -149,7 +154,11 @@ export class DirectoryScanner implements IDirectoryScanner {
       absolute: true,
       nodir: true,
       dot: false,
-      ignore: FileIgnore.PATTERNS,
+      ignore: FileIgnore.globs(),
+      // Keep ignore matching case-sensitive on every platform. FileIgnore.match()
+      // compares path segments exactly, so the macOS/Windows nocase default would
+      // prune valid sources (e.g. src/Build/Main.ts) that match() keeps.
+      nocase: false,
       maxDepth: Infinity,
     })
 
@@ -166,7 +175,7 @@ export class DirectoryScanner implements IDirectoryScanner {
         return false
       }
 
-      return scannerExtensions.includes(ext) && !this.ignoreInstance.ignores(relativeFilePath)
+      return this.extensions.has(ext) && !this.ignoreInstance.ignores(relativeFilePath)
     })
     log.info("discovered candidate files for indexing", {
       workspacePath: scanWorkspace,
@@ -265,7 +274,12 @@ export class DirectoryScanner implements IDirectoryScanner {
           }
 
           // Read file content using fs/promises
-          const content = await readFile(filePath, "utf-8")
+          const bytes = await readFile(filePath)
+          if (isBinary(bytes)) {
+            skippedCount++
+            return
+          }
+          const content = bytes.toString("utf-8")
 
           if (this._cancelled) {
             return
@@ -643,6 +657,8 @@ export class DirectoryScanner implements IDirectoryScanner {
           batchSize: batchBlocks.length,
         })
 
+        if (error instanceof EmbeddingProblem) break
+
         if (attempts < this.maxBatchRetries) {
           this.emitRetry(mode, attempts, batchBlocks.length, error)
           const delay = INITIAL_RETRY_DELAY_MS * Math.pow(2, attempts - 1)
@@ -653,14 +669,18 @@ export class DirectoryScanner implements IDirectoryScanner {
     }
 
     if (!success && lastError) {
-      log.error(`Failed to process batch after ${this.maxBatchRetries} attempts`)
-      this.emitError(mode, "scanner:processBatch", lastError, this.maxBatchRetries)
+      log.error(`Failed to process batch after ${attempts} attempts`)
+      this.emitError(mode, "scanner:processBatch", lastError, attempts)
       onBatchFailed?.()
       if (onError) {
         // Preserve the original error message from embedders which now have detailed messages
         const errorMessage = lastError.message || "Unknown error"
 
-        onError(new Error(`Failed to process batch after ${this.maxBatchRetries} retries: ${errorMessage}`))
+        onError(
+          lastError instanceof EmbeddingProblem
+            ? lastError
+            : new Error(`Failed to process batch after ${attempts} retries: ${errorMessage}`),
+        )
       }
     }
   }

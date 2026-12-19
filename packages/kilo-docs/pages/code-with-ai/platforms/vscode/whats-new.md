@@ -19,7 +19,8 @@ Still stumped after reading this? Come find us in discord at #vscode.
 
 ### Where did code indexing go?
 
-Code indexing is temporarily unavailable in the new extension. It is actively being worked on and is expected to return soon. Please follow [this issue](https://github.com/Kilo-Org/kilocode/issues/6144)
+Codebase indexing is available in **Settings → Indexing**. It is opt-in: choose **Global** under **Configuration scope** and turn on **Enable globally** to index every workspace, or choose **Local** and turn on **Enable for this project** to index only the current workspace. You can also configure it in `kilo.jsonc`.
+See the [Codebase Indexing documentation](/docs/customize/context/codebase-indexing) for setup details.
 
 ### How do checkpoints work in the new extension?
 
@@ -31,8 +32,8 @@ See the [Checkpoints documentation](/docs/code-with-ai/features/checkpoints) for
 ### Where is the auto-approve settings UI?
 
 The old auto-confirm commands UI has been replaced by a granular per-tool permission system.
-Open **Settings → Auto Approve** to configure each tool (bash, read, edit, glob, grep, etc.) with **Allow**, **Ask**, or **Deny**.
-There is no longer a separate command allowlist — shell execution is controlled by the `bash` tool permission.
+Open **Settings → Auto-Approve** to configure each tool (bash, read, edit, glob, grep, etc.) with **Allow**, **Ask**, or **Deny**.
+For granular exceptions, add per-command or per-path rules in the **Manage Auto-Approve Rules** section of the settings UI or under the `permission` key in `kilo.jsonc`. For example, allow `git *` for `bash` while prompting for everything else, or ask for `*.env` files while allowing other reads.
 See [Auto-Approving Actions](/docs/getting-started/settings/auto-approving-actions) for more information.
 
 ### Is the context progress graph still available?
@@ -66,7 +67,7 @@ For Markdown files, use the eye/code toggle in the file header to switch between
 
 ### How do I do code reviews in the new extension?
 
-You can now trigger local AI-powered code reviews directly by using two commands: **`/local-review`** to review all changes on your current branch vs the base branch, and **`/local-review-uncommitted`** to review staged and unstaged changes.
+You can now trigger local AI-powered code reviews directly with **`/review`**. With no arguments, it reviews staged, unstaged, and untracked changes. Use **`/review uncommitted [guidance]`** for explicit uncommitted review, **`/review branch [base] [guidance]`** for branch review, **`/review <commit-hash>`** for a commit, or **`/review <PR URL or number>`** for a pull request.
 See the [Code Reviews](/docs/automate/code-reviews/overview) documentation for the full setup and options.
 
 ### How can I see the cost of each model?

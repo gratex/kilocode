@@ -10,6 +10,7 @@ import ai.kilocode.rpc.dto.ProviderDisconnectDto
 import ai.kilocode.rpc.dto.ProviderEnableDto
 import ai.kilocode.rpc.dto.ProviderOAuthAuthorizeDto
 import ai.kilocode.rpc.dto.ProviderOAuthCallbackDto
+import ai.kilocode.rpc.dto.ProviderOAuthCancelDto
 import ai.kilocode.rpc.dto.ProviderOAuthReadyDto
 import ai.kilocode.rpc.dto.ProviderSettingsDto
 import kotlinx.coroutines.CompletableDeferred
@@ -26,8 +27,10 @@ class FakeProviderRpcApi : KiloProviderRpcApi {
     val callbacks = mutableListOf<ProviderOAuthCallbackDto>()
     val authorizesReady = ArrayDeque<CompletableDeferred<ProviderOAuthReadyDto>>()
     val callbacksReady = ArrayDeque<CompletableDeferred<ProviderActionResultDto>>()
+    val fetches = mutableListOf<CustomModelFetchDto>()
     var ready = ProviderOAuthReadyDto()
     var disconnectError: Exception? = null
+    var fetchResult = CustomModelFetchResultDto()
 
     override suspend fun state(directory: String): ProviderSettingsDto {
         assertNotEdt("provider.state")
@@ -56,6 +59,15 @@ class FakeProviderRpcApi : KiloProviderRpcApi {
         return ProviderActionResultDto(state)
     }
 
+    val cancels = mutableListOf<ProviderOAuthCancelDto>()
+    var cancelResult = true
+
+    override suspend fun cancelOAuth(input: ProviderOAuthCancelDto): Boolean {
+        assertNotEdt("provider.cancelOAuth")
+        cancels.add(input)
+        return cancelResult
+    }
+
     override suspend fun disconnect(input: ProviderDisconnectDto): ProviderActionResultDto {
         assertNotEdt("provider.disconnect")
         disconnects.add(input)
@@ -77,6 +89,7 @@ class FakeProviderRpcApi : KiloProviderRpcApi {
 
     override suspend fun fetchCustomModels(input: CustomModelFetchDto): CustomModelFetchResultDto {
         assertNotEdt("provider.fetchCustomModels")
-        return CustomModelFetchResultDto()
+        fetches.add(input)
+        return fetchResult
     }
 }

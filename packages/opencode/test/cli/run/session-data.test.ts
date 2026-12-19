@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { Event } from "@kilocode/sdk/v2"
 import { createSessionData, flushInterrupted, reduceSessionData } from "@/cli/cmd/run/session-data"
+import { displayUsage } from "@/cli/cmd/run/session-data" // kilocode_change
 import type { StreamCommit } from "@/cli/cmd/run/types"
 
 function reduce(data: ReturnType<typeof createSessionData>, event: unknown, thinking = true) {
@@ -34,6 +35,17 @@ function assistant(id: string, extra: Record<string, unknown> = {}) {
     },
   }
 }
+
+// kilocode_change start
+test("live mini usage retains tokens when dollar visibility is withheld or expires", () => {
+  const data = createSessionData()
+  const event = assistant("msg-usage", { cost: 1.25 })
+  expect(reduce(data, event).footer?.patch?.usage).toBe("2")
+  expect(displayUsage(data, true)).toBe("2 · $1.25")
+  expect(displayUsage(data, false)).toBe("2")
+  expect(event.properties.info).toHaveProperty("cost", 1.25)
+})
+// kilocode_change end
 
 function user(id: string) {
   return {
@@ -435,7 +447,6 @@ describe("run session data", () => {
             title: "",
             metadata: {
               output: "/tmp/demo\n",
-              description: "",
             },
             time: { start: 1, end: 2 },
           },
@@ -490,7 +501,6 @@ describe("run session data", () => {
           title: "",
           metadata: {
             output: "/tmp/demo\n",
-            description: "",
           },
           time: { start: 1, end: 2 },
         },

@@ -1,6 +1,17 @@
 import { Effect } from "effect"
-import { PluginV2 } from "../../plugin"
+import { define } from "../internal"
 import { ProviderV2 } from "../../provider"
+// kilocode_change start - require a plain Vertex location and a Vertex API host
+import {
+  dropBlankEndpoint,
+  isVertexHost,
+  normalizeVertexLocation,
+  parseVertexLocation,
+  requestHost,
+  resolveVertexLocation,
+  vertexEndpointDerived,
+} from "../../kilocode/provider-endpoint"
+// kilocode_change end
 
 function resolveProject(options: Record<string, any>) {
   // models.dev advertises GOOGLE_VERTEX_PROJECT for Vertex, while Google SDKs
@@ -11,16 +22,6 @@ function resolveProject(options: Record<string, any>) {
     process.env.GOOGLE_CLOUD_PROJECT ??
     process.env.GCP_PROJECT ??
     process.env.GCLOUD_PROJECT
-  )
-}
-
-function resolveLocation(options: Record<string, any>) {
-  return (
-    options.location ??
-    process.env.GOOGLE_VERTEX_LOCATION ??
-    process.env.GOOGLE_CLOUD_LOCATION ??
-    process.env.VERTEX_LOCATION ??
-    "us-central1"
   )
 }
 
@@ -42,6 +43,12 @@ function authFetch(fetchWithRuntimeOptions?: unknown) {
   // Native Vertex SDKs handle ADC internally. OpenAI-compatible Vertex endpoints
   // do not, so inject a Google access token into their fetch path.
   return async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    // kilocode_change start - the access token is for a Vertex API host
+    const host = requestHost(input)
+    if (host === undefined || !isVertexHost(host)) {
+      return typeof fetchWithRuntimeOptions === "function" ? fetchWithRuntimeOptions(input, init) : fetch(input, init)
+    }
+    // kilocode_change end
     const { GoogleAuth } = await import("google-auth-library")
     const auth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform"] })
     const client = await auth.getClient()
@@ -54,41 +61,64 @@ function authFetch(fetchWithRuntimeOptions?: unknown) {
   }
 }
 
-export const GoogleVertexPlugin = PluginV2.define({
-  id: PluginV2.ID.make("google-vertex"),
-  effect: Effect.gen(function* () {
-    return {
-      "catalog.transform": Effect.fn(function* (evt) {
+export const GoogleVertexPlugin = define({
+  id: "google-vertex",
+  effect: Effect.fn(function* (ctx) {
+    yield* ctx.catalog.transform(
+      Effect.fn(function* (evt) {
         for (const item of evt.provider.list()) {
-          if (item.provider.endpoint.type !== "aisdk") continue
+          if (item.provider.api.type !== "aisdk") continue
           if (
-            item.provider.endpoint.package !== "@ai-sdk/google-vertex" &&
-            !item.provider.endpoint.package.includes("@ai-sdk/openai-compatible")
+            item.provider.api.package !== "@ai-sdk/google-vertex" &&
+            !(
+              item.provider.id === ProviderV2.ID.googleVertex &&
+              item.provider.api.package.includes("@ai-sdk/openai-compatible")
+            )
           )
             continue
-          const project = resolveProject(item.provider.options.aisdk.provider)
-          const location = String(resolveLocation(item.provider.options.aisdk.provider))
+          const project = resolveProject(item.provider.request.body)
+          // kilocode_change start - an invalid location is reported when the provider model is used,
+          // because a failing catalog transform would disable every provider.
+          const location = normalizeVertexLocation(
+            resolveVertexLocation(item.provider.request.body.location, process.env, "google-vertex"),
+          )
+          if (location === undefined) continue
+          // kilocode_change end
           evt.provider.update(item.provider.id, (provider) => {
-            if (project) provider.options.aisdk.provider.project = project
-            provider.options.aisdk.provider.location = location
-            if (provider.endpoint.type === "aisdk" && provider.endpoint.url) {
-              provider.endpoint.url = replaceVertexVars(provider.endpoint.url, project, location)
+            if (project) provider.request.body.project = project
+            provider.request.body.location = location
+            if (provider.api.type === "aisdk" && provider.api.url) {
+              provider.api.url = replaceVertexVars(provider.api.url, project, location)
             }
-            if (provider.endpoint.type === "aisdk" && provider.endpoint.package.includes("@ai-sdk/openai-compatible")) {
-              provider.options.aisdk.provider.fetch = authFetch(provider.options.aisdk.provider.fetch)
+            if (provider.api.type === "aisdk" && provider.api.package.includes("@ai-sdk/openai-compatible")) {
+              provider.request.body.fetch = authFetch(provider.request.body.fetch)
             }
           })
         }
       }),
-      "aisdk.sdk": Effect.fn(function* (evt) {
+    )
+    yield* ctx.aisdk.sdk(
+      Effect.fn(function* (evt) {
         if (evt.model.providerID === ProviderV2.ID.googleVertex && evt.package.includes("@ai-sdk/openai-compatible")) {
+          // kilocode_change start - a location is a Vertex region only when the endpoint is derived from it;
+          // an explicit other host keeps its own location input
+          dropBlankEndpoint(evt.options)
+          if (vertexEndpointDerived(evt.options.baseURL))
+            evt.options.location = parseVertexLocation(
+              resolveVertexLocation(evt.options.location, process.env, "google-vertex"),
+            )
+          // kilocode_change end
           evt.options.fetch = authFetch(evt.options.fetch)
           return
         }
         if (evt.package !== "@ai-sdk/google-vertex") return
         const mod = yield* Effect.promise(() => import("@ai-sdk/google-vertex"))
         const project = resolveProject(evt.options)
-        const location = resolveLocation(evt.options)
+        // kilocode_change start - validate the location only when the endpoint derives from it
+        dropBlankEndpoint(evt.options)
+        const raw = resolveVertexLocation(evt.options.location, process.env, "google-vertex")
+        const location = vertexEndpointDerived(evt.options.baseURL) ? parseVertexLocation(raw) : raw
+        // kilocode_change end
         const options = { ...evt.options }
         delete options.fetch
         evt.sdk = mod.createVertex({
@@ -97,49 +127,60 @@ export const GoogleVertexPlugin = PluginV2.define({
           location,
         })
       }),
-      "aisdk.language": Effect.fn(function* (evt) {
+    )
+    yield* ctx.aisdk.language(
+      Effect.fn(function* (evt) {
         if (evt.model.providerID !== ProviderV2.ID.googleVertex) return
-        evt.language = evt.sdk.languageModel(String(evt.model.apiID).trim())
+        evt.language = evt.sdk.languageModel(String(evt.model.api.id).trim())
       }),
-    }
+    )
   }),
 })
 
-export const GoogleVertexAnthropicPlugin = PluginV2.define({
-  id: PluginV2.ID.make("google-vertex-anthropic"),
-  effect: Effect.gen(function* () {
-    return {
-      "catalog.transform": Effect.fn(function* (evt) {
+export const GoogleVertexAnthropicPlugin = define({
+  id: "google-vertex-anthropic",
+  effect: Effect.fn(function* (ctx) {
+    yield* ctx.catalog.transform(
+      Effect.fn(function* (evt) {
         for (const item of evt.provider.list()) {
-          if (item.provider.endpoint.type !== "aisdk") continue
-          if (item.provider.endpoint.package !== "@ai-sdk/google-vertex/anthropic") continue
+          if (item.provider.api.type !== "aisdk") continue
+          if (item.provider.api.package !== "@ai-sdk/google-vertex/anthropic") continue
           const project =
-            item.provider.options.aisdk.provider.project ??
+            item.provider.request.body.project ??
             process.env.GOOGLE_CLOUD_PROJECT ??
             process.env.GCP_PROJECT ??
             process.env.GCLOUD_PROJECT
-          const location =
-            item.provider.options.aisdk.provider.location ??
-            process.env.GOOGLE_CLOUD_LOCATION ??
-            process.env.VERTEX_LOCATION ??
-            "global"
+          // kilocode_change start - one region resolution shared with the model-time validator;
+          // an invalid location is reported when the provider model is used
+          const location = resolveVertexLocation(
+            item.provider.request.body.location,
+            process.env,
+            "google-vertex-anthropic",
+          )
+          const normalized = normalizeVertexLocation(location)
+          if (normalized === undefined) continue
+          // kilocode_change end
           evt.provider.update(item.provider.id, (provider) => {
-            if (project) provider.options.aisdk.provider.project = project
-            provider.options.aisdk.provider.location = location
+            if (project) provider.request.body.project = project
+            provider.request.body.location = normalized // kilocode_change - the normalized region
           })
         }
       }),
-      "aisdk.sdk": Effect.fn(function* (evt) {
+    )
+    yield* ctx.aisdk.sdk(
+      Effect.fn(function* (evt) {
         if (evt.package !== "@ai-sdk/google-vertex/anthropic") return
         const mod = yield* Effect.promise(() => import("@ai-sdk/google-vertex/anthropic"))
         const project =
           typeof evt.options.project === "string"
             ? evt.options.project
             : (process.env.GOOGLE_CLOUD_PROJECT ?? process.env.GCP_PROJECT ?? process.env.GCLOUD_PROJECT)
-        const location =
-          typeof evt.options.location === "string"
-            ? evt.options.location
-            : (process.env.GOOGLE_CLOUD_LOCATION ?? process.env.VERTEX_LOCATION ?? "global")
+        // kilocode_change start - require a Google Cloud region only when the endpoint derives
+        // from the location; an explicit other host keeps its own location input
+        dropBlankEndpoint(evt.options)
+        const raw = resolveVertexLocation(evt.options.location, process.env, "google-vertex-anthropic")
+        const location = vertexEndpointDerived(evt.options.baseURL) ? parseVertexLocation(raw) : raw
+        // kilocode_change end
         evt.sdk = mod.createVertexAnthropic({
           ...evt.options,
           project,
@@ -153,10 +194,12 @@ export const GoogleVertexAnthropicPlugin = PluginV2.define({
             : {}),
         })
       }),
-      "aisdk.language": Effect.fn(function* (evt) {
+    )
+    yield* ctx.aisdk.language(
+      Effect.fn(function* (evt) {
         if (evt.model.providerID !== ProviderV2.ID.make("google-vertex-anthropic")) return
-        evt.language = evt.sdk.languageModel(String(evt.model.apiID).trim())
+        evt.language = evt.sdk.languageModel(String(evt.model.api.id).trim())
       }),
-    }
+    )
   }),
 })

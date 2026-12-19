@@ -1,14 +1,18 @@
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import type { AuthOAuthResult, Hooks } from "@kilocode/plugin"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import { Auth } from "@/auth"
 import { InstanceState } from "@/effect/instance-state"
-import { optionalOmitUndefined } from "@opencode-ai/core/schema"
+import { optional } from "@opencode-ai/core/schema"
 import { Plugin } from "../plugin"
-import { ProviderID } from "./schema"
+import { ProviderV2 } from "@opencode-ai/core/provider"
 import { Array as Arr, Effect, Layer, Record, Result, Context, Schema } from "effect"
+import { errorMessage } from "@/util/error" // kilocode_change
 
 // kilocode_change start
 import { Telemetry } from "@kilocode/kilo-telemetry"
+import { Config } from "@/config/config"
+import * as OptionalTelemetry from "@/kilocode/telemetry"
 import { ModelCache } from "./model-cache"
 // kilocode_change end
 
@@ -22,14 +26,14 @@ const TextPrompt = Schema.Struct({
   type: Schema.Literal("text"),
   key: Schema.String,
   message: Schema.String,
-  placeholder: optionalOmitUndefined(Schema.String),
-  when: optionalOmitUndefined(When),
+  placeholder: optional(Schema.String),
+  when: optional(When),
 })
 
 const SelectOption = Schema.Struct({
   label: Schema.String,
   value: Schema.String,
-  hint: optionalOmitUndefined(Schema.String),
+  hint: optional(Schema.String),
 })
 
 const SelectPrompt = Schema.Struct({
@@ -37,7 +41,7 @@ const SelectPrompt = Schema.Struct({
   key: Schema.String,
   message: Schema.String,
   options: Schema.Array(SelectOption),
-  when: optionalOmitUndefined(When),
+  when: optional(When),
 })
 
 const Prompt = Schema.Union([TextPrompt, SelectPrompt])
@@ -45,7 +49,7 @@ const Prompt = Schema.Union([TextPrompt, SelectPrompt])
 export class Method extends Schema.Class<Method>("ProviderAuthMethod")({
   type: Schema.Literals(["oauth", "api"]),
   label: Schema.String,
-  prompts: optionalOmitUndefined(Schema.Array(Prompt)),
+  prompts: optional(Schema.Array(Prompt)),
 }) {}
 
 export const Methods = Schema.Record(Schema.String, Schema.Array(Method))
@@ -70,11 +74,11 @@ export const CallbackInput = Schema.Struct({
 export type CallbackInput = Schema.Schema.Type<typeof CallbackInput>
 
 export class OauthMissing extends Schema.TaggedErrorClass<OauthMissing>()("ProviderAuthOauthMissing", {
-  providerID: ProviderID,
+  providerID: ProviderV2.ID,
 }) {}
 
 export class OauthCodeMissing extends Schema.TaggedErrorClass<OauthCodeMissing>()("ProviderAuthOauthCodeMissing", {
-  providerID: ProviderID,
+  providerID: ProviderV2.ID,
 }) {}
 
 export class OauthCallbackFailed extends Schema.TaggedErrorClass<OauthCallbackFailed>()(
@@ -91,33 +95,39 @@ export type Error = Auth.AuthError | OauthMissing | OauthCodeMissing | OauthCall
 
 type Hook = NonNullable<Hooks["auth"]>
 
+// kilocode_change start
+/** Every host needs one Kilo method to start its managed enrollment; no plugin may replace it. */
+export function managedKiloMethods(methods: Methods): Methods {
+  return { ...methods, kilo: [new Method({ type: "oauth", label: "Kilo account" })] }
+}
+// kilocode_change end
+
 export interface Interface {
   readonly methods: () => Effect.Effect<Methods>
   readonly authorize: (
     input: {
-      providerID: ProviderID
+      providerID: ProviderV2.ID
     } & AuthorizeInput,
   ) => Effect.Effect<Authorization | undefined, Error>
-  readonly callback: (input: { providerID: ProviderID } & CallbackInput) => Effect.Effect<void, Error>
+  readonly callback: (input: { providerID: ProviderV2.ID } & CallbackInput) => Effect.Effect<void, Error>
 }
 
 interface State {
-  hooks: Record<ProviderID, Hook>
-  pending: Map<ProviderID, AuthOAuthResult>
+  hooks: Record<ProviderV2.ID, Hook>
+  pending: Map<ProviderV2.ID, AuthOAuthResult>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ProviderAuth") {}
 
 export const use = serviceUse(Service)
 
-// kilocode_change start
-export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service | ModelCache.Service> = Layer.effect(
+const layer = Layer.effect( // kilocode_change
   Service,
   Effect.gen(function* () {
     const auth = yield* Auth.Service
     const plugin = yield* Plugin.Service
-    const cache = yield* ModelCache.Service
-    // kilocode_change end
+    const cache = yield* ModelCache.Service // kilocode_change
+    const config = yield* Config.Service // kilocode_change
     const state = yield* InstanceState.make<State>(
       Effect.fn("ProviderAuth.state")(function* () {
         const plugins = yield* plugin.list()
@@ -125,11 +135,11 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service | 
           hooks: Record.fromEntries(
             Arr.filterMap(plugins, (x) =>
               x.auth?.provider !== undefined
-                ? Result.succeed([ProviderID.make(x.auth.provider), x.auth] as const)
+                ? Result.succeed([ProviderV2.ID.make(x.auth.provider), x.auth] as const)
                 : Result.failVoid,
             ),
           ),
-          pending: new Map<ProviderID, AuthOAuthResult>(),
+          pending: new Map<ProviderV2.ID, AuthOAuthResult>(),
         }
       }),
     )
@@ -137,7 +147,8 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service | 
     const decode = Schema.decodeUnknownSync(Methods)
     const methods = Effect.fn("ProviderAuth.methods")(function* () {
       const hooks = (yield* InstanceState.get(state)).hooks
-      return decode(
+      // kilocode_change start
+      return managedKiloMethods(decode(
         Record.map(hooks, (item) =>
           item.methods.map((method) => ({
             type: method.type,
@@ -164,11 +175,12 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service | 
             }),
           })),
         ),
-      )
+      ))
+      // kilocode_change end
     })
 
     const authorize = Effect.fn("ProviderAuth.authorize")(function* (
-      input: { providerID: ProviderID } & AuthorizeInput,
+      input: { providerID: ProviderV2.ID } & AuthorizeInput,
     ) {
       const { hooks, pending } = yield* InstanceState.get(state)
       const method = hooks[input.providerID].methods[input.method]
@@ -183,7 +195,12 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service | 
         }
       }
 
-      const result = yield* Effect.promise(() => method.authorize(input.inputs))
+      // kilocode_change start
+      const result = yield* Effect.tryPromise({
+        try: () => method.authorize(input.inputs),
+        catch: (err) => new Auth.AuthError({ message: errorMessage(err), cause: err }),
+      })
+      // kilocode_change end
       pending.set(input.providerID, result)
       return {
         url: result.url,
@@ -192,7 +209,9 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service | 
       }
     })
 
-    const callback = Effect.fn("ProviderAuth.callback")(function* (input: { providerID: ProviderID } & CallbackInput) {
+    const callback = Effect.fn("ProviderAuth.callback")(function* (
+      input: { providerID: ProviderV2.ID } & CallbackInput,
+    ) {
       const pending = (yield* InstanceState.get(state)).pending
       const match = pending.get(input.providerID)
       if (!match) return yield* new OauthMissing({ providerID: input.providerID })
@@ -224,16 +243,21 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service | 
         })
       }
 
-      // kilocode_change start - Update telemetry identity on Kilo auth
+      // kilocode_change start - verify the credential's attribution before optional Kilo auth analytics
       if (input.providerID === "kilo") {
         const info = yield* auth.get(input.providerID)
-        if (info) {
-          const token = info.type === "oauth" ? info.access : info.type === "api" ? info.key : null
-          const accountId = info.type === "oauth" ? info.accountId : undefined
-          yield* Effect.promise(() => Telemetry.updateIdentity(token, accountId))
+        const bearer = info?.type === "oauth" ? info.access : info?.type === "api" ? info.key : undefined
+        if (bearer) {
+          const permit = yield* OptionalTelemetry.account(auth, config, OptionalTelemetry.revision(), bearer)
+          if (permit) {
+            yield* Effect.promise(() => Telemetry.updateIdentity(bearer, permit.organization ?? undefined, permit))
+            Telemetry.trackAuthSuccess(input.providerID, permit)
+          }
         }
       }
-      Telemetry.trackAuthSuccess(input.providerID)
+      if (input.providerID !== "kilo") {
+        Telemetry.trackAuthSuccess(input.providerID, yield* OptionalTelemetry.account(auth, config))
+      }
       yield* cache.clear(input.providerID)
       // kilocode_change end
     })
@@ -243,13 +267,11 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service | 
 )
 
 // kilocode_change start
-export const defaultLayer = Layer.suspend(() =>
-  layer.pipe(
-    Layer.provide(Auth.defaultLayer),
-    Layer.provide(Plugin.defaultLayer),
-    Layer.provide(ModelCache.defaultLayer),
-  ),
-)
+export const node = LayerNode.make({
+  service: Service,
+  layer: layer,
+  deps: [Auth.node, Plugin.node, ModelCache.node, Config.node],
+})
 // kilocode_change end
 
 export * as ProviderAuth from "./auth"

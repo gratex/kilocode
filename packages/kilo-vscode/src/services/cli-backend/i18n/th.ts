@@ -1,6 +1,10 @@
 export const dict = {
-  "server.processExited": "กระบวนการ CLI ออกด้วยรหัส {{code}} ก่อนที่เซิร์ฟเวอร์จะเริ่มทำงาน",
-  "server.startupTimeout": "หมดเวลาการเริ่มต้นเซิร์ฟเวอร์หลังจาก {{seconds}} วินาที",
+  "server.processExited": "กระบวนการ CLI ออกด้วยรหัส {{code}} ก่อนที่เซิร์ฟเวอร์จะเริ่มต้น",
+  "server.processSignaled": "กระบวนการ CLI ถูกยุติโดยสัญญาณ {{signal}} ก่อนที่เซิร์ฟเวอร์จะเริ่มต้น",
+  "server.spawnFailed": "ไม่สามารถเริ่มต้นไบนารี CLI ({{code}})",
+  "server.startupTimeout": "หมดเวลาเริ่มต้นเซิร์ฟเวอร์หลังจาก {{seconds}} วินาที",
   "remote.connected": "Kilo Remote: เชื่อมต่อแล้ว",
   "remote.connecting": "Kilo Remote: กำลังเชื่อมต่อ\u2026",
+  "server.movedToV2": "คุณย้ายไปใช้ v2 แล้ว โปรดอัปเดต",
+  "server.movedToV2.restore": "เปิดขั้นตอนการกู้คืน",
 } as const

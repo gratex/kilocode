@@ -82,6 +82,14 @@ data class ProviderOAuthCallbackDto(
     val providerId: String,
     val method: String,
     val code: String? = null,
+    /** Managed CLI attempt to complete exactly; null for the legacy flow. */
+    val attemptID: String? = null,
+)
+
+@Serializable
+data class ProviderOAuthCancelDto(
+    val directory: String,
+    val attemptID: String,
 )
 
 @Serializable
@@ -90,6 +98,8 @@ data class ProviderOAuthReadyDto(
     val method: String = "auto",
     val instructions: String? = null,
     val error: String? = null,
+    /** Managed CLI attempt to cancel or complete exactly; null for the legacy flow. */
+    val attemptID: String? = null,
 )
 
 @Serializable
@@ -133,7 +143,10 @@ data class CustomModelDto(
 @Serializable
 data class CustomModelFetchDto(
     val baseUrl: String,
+    val directory: String,
+    val providerId: String? = null,
     val apiKey: String? = null,
+    val env: String? = null,
     val headers: Map<String, String> = emptyMap(),
 )
 
@@ -141,6 +154,7 @@ data class CustomModelFetchDto(
 data class CustomModelFetchResultDto(
     val models: List<String> = emptyList(),
     val error: String? = null,
+    val envMissing: Boolean = false,
 )
 
 @Serializable

@@ -3,9 +3,10 @@ import { spawn } from "child_process"
 import fs from "fs/promises"
 import path from "path"
 import os from "os"
-import { Cause, Effect, Exit, Layer } from "effect"
+import { Cause, Effect, Exit } from "effect"
 import { testEffect } from "../lib/effect"
-import { AppFileSystem } from "@opencode-ai/core/filesystem"
+import { AppNodeBuilder } from "@opencode-ai/core/effect/app-node-builder"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
 import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { Global } from "@opencode-ai/core/global"
 import { Hash } from "@opencode-ai/core/util/hash"
@@ -40,6 +41,7 @@ type Msg = {
   ready?: string
   active?: string
   done?: string
+  handoff?: "visible" | "absent" // kilocode_change
 }
 
 const root = path.join(import.meta.dir, "../..")
@@ -110,7 +112,7 @@ const testGlobal = Global.layerWith({
   log: os.tmpdir(),
 })
 
-const testLayer = EffectFlock.layer.pipe(Layer.provide(testGlobal), Layer.provide(AppFileSystem.defaultLayer))
+const testLayer = AppNodeBuilder.build(EffectFlock.node, [[Global.node, testGlobal]])
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -327,6 +329,36 @@ describe("util.effect-flock", () => {
     }),
   )
 
+  // kilocode_change start - distinguish the second EPERM from persistent denial without an NTFS timing race
+  for (const handoff of ["visible", "absent"] as const) {
+    it.live(`handles the second Windows mkdir EPERM when the lock directory is ${handoff}`, () =>
+      Effect.promise(async () => {
+        const dir = await fs.mkdtemp(path.join(os.tmpdir(), "eflock-handoff-"))
+        const done = path.join(dir, "done")
+        try {
+          const result = await run({ key: "eflock:handoff", dir, done, handoff })
+          const trace = result.stdout.toString().trim()
+          const stderr = result.stderr.toString()
+          if (handoff === "visible") {
+            expect({ code: result.code, trace, stderr }).toEqual({
+              code: 0,
+              trace: "mkdir stat mkdir stat mkdir",
+              stderr: "",
+            })
+            expect(await fs.readFile(done, "utf8")).toBe("1\n")
+          } else {
+            expect({ code: result.code, trace }).toEqual({ code: 1, trace: "mkdir stat mkdir stat" })
+            expect(stderr).toContain("EPERM: controlled mkdir denial")
+            expect(await exists(done)).toBe(false)
+          }
+        } finally {
+          await fs.rm(dir, { recursive: true, force: true })
+        }
+      }),
+    )
+  }
+  // kilocode_change end
+
   it.live(
     "enforces mutual exclusion under process contention",
     () =>
@@ -342,8 +374,11 @@ describe("util.effect-flock", () => {
             Array.from({ length: n }, () => run({ key: "eflock:stress", dir, done, active, holdMs: 30 })),
           )
 
-          expect(out.map((x) => x.code)).toEqual(Array.from({ length: n }, () => 0))
-          expect(out.map((x) => x.stderr.toString()).filter(Boolean)).toEqual([])
+          // kilocode_change start - show the child's diagnostic even when its exit code is wrong
+          expect(out.map(({ code, stderr }) => ({ code, stderr: stderr.toString() }))).toEqual(
+            Array.from({ length: n }, () => ({ code: 0, stderr: "" })),
+          )
+          // kilocode_change end
 
           const lines = (await fs.readFile(done, "utf8"))
             .split("\n")

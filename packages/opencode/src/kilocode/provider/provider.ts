@@ -8,11 +8,24 @@
 
 import { createKilo, type KiloProvider, AI_SDK_PROVIDERS, PROMPTS } from "@kilocode/kilo-gateway"
 import { DEFAULT_HEADERS } from "@/kilocode/const"
-import { ProviderID, ModelID } from "@/provider/schema"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { ModelV2 } from "@opencode-ai/core/model"
 import { optionalOmitUndefined } from "@opencode-ai/core/schema"
+import { ProviderError } from "@/provider/error"
 import { Effect, Schema } from "effect"
 import type { LanguageModelV3 } from "@ai-sdk/provider"
 import { mapValues, omit, pickBy } from "remeda"
+import { reasoningSummary } from "./reasoning-summary"
+import {
+  dropBlankEndpoint,
+  isVertexHost,
+  parseAzureResourceName,
+  parseVertexLocation,
+  requestHost,
+  resolveVertexLocation,
+  vertexEndpointDerived,
+} from "@opencode-ai/core/kilocode/provider-endpoint"
+import type { Provider } from "@/provider/provider"
 
 /** Default timeout (ms) for provider HTTP requests (connection phase). */
 export const REQUEST_TIMEOUT_MS = 300_000 // 5 minutes
@@ -43,6 +56,11 @@ export const KILO_MODEL_SCHEMA_EXTENSIONS = {
       avgAttemptCostUsd: Schema.Finite,
     }),
   ),
+  autoRouting: optionalOmitUndefined(
+    Schema.Struct({
+      models: Schema.Array(Schema.String),
+    }),
+  ),
   ai_sdk_provider: Schema.optional(Schema.Literals(AI_SDK_PROVIDERS)),
 }
 
@@ -59,6 +77,7 @@ export function patchModelsDevModel(providerID: string, source: any) {
     mayTrainOnYourPrompts: source.mayTrainOnYourPrompts,
     hasUserByokAvailable: source.hasUserByokAvailable,
     terminalBench: source.terminalBench,
+    autoRouting: source.autoRouting,
     ai_sdk_provider: source.ai_sdk_provider,
     options: source.options ?? {},
   }
@@ -76,6 +95,7 @@ export function patchConfigModel(cfg: any, existing: any) {
     mayTrainOnYourPrompts: cfg.mayTrainOnYourPrompts ?? existing?.mayTrainOnYourPrompts,
     hasUserByokAvailable: cfg.hasUserByokAvailable ?? existing?.hasUserByokAvailable,
     terminalBench: existing?.terminalBench,
+    autoRouting: existing?.autoRouting,
     ai_sdk_provider: cfg.ai_sdk_provider ?? existing?.ai_sdk_provider,
     variants: cfg.variants
       ? mapValues(
@@ -84,6 +104,39 @@ export function patchConfigModel(cfg: any, existing: any) {
         )
       : {},
   }
+}
+
+const CUSTOM_PROVIDER_PACKAGES = new Set(["@ai-sdk/openai-compatible", "@ai-sdk/openai", "@ai-sdk/anthropic"])
+const FALLBACK_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"]
+type Variants = NonNullable<Provider.Model["variants"]>
+type Generate = (model: Provider.Model) => Variants
+
+export function customProviderVariants(model: Provider.Model, npm: unknown, generate: Generate): Variants {
+  if (model.variants && Object.keys(model.variants).length > 0) return model.variants
+
+  const supported = typeof npm === "string" && CUSTOM_PROVIDER_PACKAGES.has(npm) && model.api.npm === npm
+  const variants = generate(model)
+  if (Object.keys(variants).length > 0) return variants
+  if (!model.capabilities.reasoning || !supported) return variants
+
+  return Object.fromEntries(
+    FALLBACK_EFFORTS.map((effort) => {
+      if (npm === "@ai-sdk/anthropic") {
+        return [effort, effort === "none" ? { thinking: { type: "disabled" } } : { effort }]
+      }
+      if (npm === "@ai-sdk/openai") {
+        return [
+          effort,
+          {
+            reasoningEffort: effort,
+            reasoningSummary: reasoningSummary(model),
+            include: ["reasoning.encrypted_content"],
+          },
+        ]
+      }
+      return [effort, { reasoningEffort: effort }]
+    }),
+  )
 }
 
 // ---------------------------------------------------------------------------
@@ -118,9 +171,9 @@ function useLanguageModel(sdk: any) {
   return sdk.responses === undefined && sdk.chat === undefined
 }
 
-export function patchKiloProviderPrivacy(provider: { options?: Record<string, any> } | undefined, config: any) {
-  if (!provider || config.hide_prompt_training_models !== true) return
-  provider.options = { ...provider.options, dataCollection: "deny" }
+export function publicKiloProvider(provider: Provider.Info): Provider.Info {
+  if (provider.id !== "kilo") return provider
+  return { ...provider, key: undefined, options: omit(provider.options, ["apiKey", "kilocodeToken"]) }
 }
 
 export function kiloCustomLoaders(dep: CustomDep): Record<string, CustomLoader> {
@@ -161,9 +214,7 @@ export function kiloCustomLoaders(dep: CustomDep): Record<string, CustomLoader> 
         options,
         async getModel(sdk: KiloProvider, modelID: string) {
           const provider = input.models[modelID]?.ai_sdk_provider
-          if (provider === "alibaba") return sdk.alibaba(modelID)
           if (provider === "anthropic") return sdk.anthropic(modelID)
-          if (provider === "mistral") return sdk.mistral(modelID)
           if (provider === "openai") return sdk.openai(modelID)
           if (provider === "openai-compatible") return sdk.openaiCompatible(modelID)
           return sdk.languageModel(modelID)
@@ -231,34 +282,189 @@ export function patchCustomLoaderResult(
 // getSmallModel helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Validates the endpoint inputs a provider model is configured with.
+ *
+ * A Vertex location is validated when the request URL derives from it: an unset, blank or
+ * whitespace-only URL, or a catalog template. Then the location is the option when set, otherwise
+ * the environment names the region, otherwise the provider default; it must be a Google Cloud region
+ * or multi-region name, and it is stored normalized. Any concrete URL, including a Vertex API host,
+ * is used as given by the SDK, so its location input is not validated and is left untouched. An
+ * Azure resource name must be a single DNS label unless a `baseURL` is configured. Anything else
+ * raises a configuration error when the model is used.
+ */
+export function resolveEndpointOptions(
+  providerID: string,
+  modelURL: string | undefined,
+  options: Record<string, any>,
+  env: Record<string, string | undefined> = process.env,
+) {
+  dropBlankEndpoint(options)
+  const url = typeof options.baseURL === "string" ? options.baseURL : modelURL
+  if (providerID === "google-vertex" || providerID === "google-vertex-anthropic") {
+    if (vertexEndpointDerived(url)) {
+      const location = resolveVertexLocation(options.location, env, providerID)
+      options.location = parseVertexLocation(location)
+    }
+    return
+  }
+  if (typeof options.baseURL === "string") return
+  if (providerID === "azure" && typeof options.resourceName === "string") {
+    // A blank or whitespace-only name is unset, as in the catalog transform and the Azure plugin,
+    // so it reports a missing name instead of an invalid one.
+    if (options.resourceName.trim() === "") delete options.resourceName
+    else options.resourceName = parseAzureResourceName(options.resourceName)
+  }
+}
+
 export function kiloSmallModelPriority(providerID: string): string[] | undefined {
   if (providerID.startsWith("kilo")) return ["kilo-auto/small"]
   return undefined
 }
 
+/**
+ * Kilo credentials come only from the managed account. No environment variable, stored auth entry or provider
+ * config key is treated as a Kilo credential.
+ */
+export function hasKiloCredentials(
+  _cfg: { provider?: Record<string, { options?: { apiKey?: string } } | null> },
+  _auth: unknown,
+  _env: Record<string, string | undefined>,
+) {
+  return false
+}
+
 // ---------------------------------------------------------------------------
-// Fetch timeout wrapper
+// Vertex authentication
+// ---------------------------------------------------------------------------
+
+/**
+ * Wraps `fetch` so a Google Cloud access token is attached only to a Vertex API host.
+ *
+ * An explicit `baseURL` on another host (a proxy, or an OpenAI-compatible gateway) is forwarded
+ * unchanged, so no Google credentials travel to a host that is not Vertex. `credentials` is the
+ * stored service-account key, used in place of application default credentials when present.
+ */
+export function vertexAuthFetch(credentials: Record<string, unknown> | undefined) {
+  return async (input: RequestInfo | URL, init?: RequestInit) => {
+    const host = requestHost(input)
+    if (host === undefined || !isVertexHost(host)) return fetch(input, init)
+    // Loaded on first Vertex request: a static import would pull the library into every CLI start.
+    const { GoogleAuth } = await import("google-auth-library")
+    const auth = new GoogleAuth({
+      scopes: ["https://www.googleapis.com/auth/cloud-platform"],
+      ...(credentials ? { credentials } : {}),
+    })
+    const client = await auth.getClient()
+    const token = await client.getAccessToken()
+
+    const headers = new Headers(init?.headers)
+    headers.set("Authorization", `Bearer ${token.token}`)
+
+    return fetch(input, { ...init, headers })
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fetch timeout wrappers
 // Replaces AbortSignal.timeout() with a cancellable setTimeout+AbortController
-// so the timer is cleared once response headers arrive. This prevents healthy
-// streaming responses from being aborted mid-stream.
+// so the timer is cleared once response headers arrive, then hands the remaining
+// deadline to wrapFirstByte until the body produces data. One configured
+// `timeout` value bounds both phases together, so providers that accept a
+// request and go silent cannot hang the agent loop, while healthy streaming
+// responses are never aborted mid-stream.
 // ---------------------------------------------------------------------------
+
+/**
+ * Resolves the configured request timeout in milliseconds. `timeout: false`
+ * explicitly disables it (returns `undefined`); any other invalid, unset or
+ * non-positive value falls back to {@link REQUEST_TIMEOUT_MS} so the wait for a
+ * provider response is always bounded rather than left open-ended.
+ */
+export function requestTimeout(options: Record<string, any>): number | undefined {
+  const ms = options["timeout"] ?? REQUEST_TIMEOUT_MS
+  if (ms === false) return undefined
+  if (typeof ms === "number" && Number.isFinite(ms) && ms > 0) return ms
+  return REQUEST_TIMEOUT_MS
+}
 
 export function buildTimeoutSignal(options: Record<string, any>): {
   signal: AbortSignal | undefined
   clear: () => void
 } {
-  const ms = options["timeout"] ?? REQUEST_TIMEOUT_MS
-  if (ms === false || ms === undefined || ms === null) return { signal: undefined, clear() {} }
+  const ms = requestTimeout(options)
+  if (ms === undefined) return { signal: undefined, clear() {} }
 
   const controller = new AbortController()
-  const timer = setTimeout(
-    () => controller.abort(new DOMException("The operation timed out.", "TimeoutError")),
-    ms as number,
-  )
+  const timer = setTimeout(() => controller.abort(new DOMException("The operation timed out.", "TimeoutError")), ms)
   return {
     signal: controller.signal,
     clear() {
       clearTimeout(timer)
     },
   }
+}
+
+/**
+ * Bounds the wait for the response body's first byte by `ms`.
+ *
+ * Response headers do not prove a live stream: a provider can answer 200 with
+ * SSE headers and then never send data. The connection-phase timeout is cleared
+ * as soon as headers arrive, so that state used to hang the agent loop forever
+ * (the turn sits between step-finish and the next step-start with no error).
+ *
+ * Only the first byte is guarded. Once any data arrives the wrapper becomes a
+ * passthrough, so idle gaps inside a streaming response (reasoning, buffering,
+ * slow token generation) are never touched here and remain opt-in through
+ * `chunkTimeout`.
+ */
+export function wrapFirstByte(res: Response, ms: number, ctl: AbortController) {
+  if (typeof ms !== "number" || ms <= 0) return res
+  if (!res.body) return res
+
+  const reader = res.body.getReader()
+  let seen = false
+  const body = new ReadableStream<Uint8Array>({
+    async pull(ctrl) {
+      if (seen) {
+        const part = await reader.read()
+        if (part.done) return ctrl.close()
+        return ctrl.enqueue(part.value)
+      }
+
+      const part = await new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
+        const id = setTimeout(() => {
+          const err = new ProviderError.ResponseStreamError(`Provider sent no response data within ${ms}ms`)
+          ctl.abort(err)
+          void reader.cancel(err)
+          reject(err)
+        }, ms)
+
+        reader.read().then(
+          (part) => {
+            clearTimeout(id)
+            resolve(part)
+          },
+          (err) => {
+            clearTimeout(id)
+            reject(err)
+          },
+        )
+      })
+
+      seen = true
+      if (part.done) return ctrl.close()
+      ctrl.enqueue(part.value)
+    },
+    async cancel(reason) {
+      ctl.abort(reason)
+      await reader.cancel(reason)
+    },
+  })
+
+  return new Response(body, {
+    headers: new Headers(res.headers),
+    status: res.status,
+    statusText: res.statusText,
+  })
 }

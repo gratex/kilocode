@@ -16,6 +16,7 @@ import type { CacheManager } from "./cache-manager"
 import type { Disposable } from "./runtime"
 import { Log } from "../util/log"
 import { sanitizeErrorMessage } from "./shared/validation-helpers"
+import { EmbeddingProblem } from "./shared/embedding-problem"
 import { DEFAULT_VECTOR_STORE } from "./constants"
 import type { WorktreeOverlay } from "./worktree-overlay"
 
@@ -37,7 +38,6 @@ export class CodeIndexOrchestrator {
     private readonly fileWatcher: IFileWatcher,
     private readonly onTelemetry?: IndexingTelemetryReporter,
     private readonly overlay?: WorktreeOverlay,
-    private readonly independent = false,
   ) {}
 
   private getTelemetryMeta(): IndexingTelemetryMeta {
@@ -126,7 +126,8 @@ export class CodeIndexOrchestrator {
           log.error("batch processing failed", { err: summary.batchError })
           this.overlay?.prepare()
           this.stateManager.setSystemState("Error", `Failed to process file changes: ${summary.batchError.message}`)
-          this.emitError("orchestrator:watcher", summary.batchError, "watcher")
+          if (summary.batchError instanceof EmbeddingProblem) this.stopWatcher()
+          else this.emitError("orchestrator:watcher", summary.batchError, "watcher")
         }),
       ]
       this.fileWatcher.setCollecting(false)
@@ -215,7 +216,7 @@ export class CodeIndexOrchestrator {
         })
       }
 
-      const hasExistingData = this.overlay || this.independent ? false : await this.vectorStore.hasIndexedData()
+      const hasExistingData = this.overlay ? false : await this.vectorStore.hasIndexedData()
       if (!this.overlay && !hasExistingData) {
         if (!collectionCreated) await this.vectorStore.clearCollection()
         await this.cacheManager.clearCacheFile()
@@ -255,7 +256,7 @@ export class CodeIndexOrchestrator {
       }
     } catch (err) {
       log.error("error during indexing", { err })
-      this.emitError("orchestrator:startIndexing", err, source, trigger, mode)
+      if (!(err instanceof EmbeddingProblem)) this.emitError("orchestrator:startIndexing", err, source, trigger, mode)
 
       if (started) {
         log.info("indexing failed after starting; preserving cache for retry")
@@ -332,6 +333,9 @@ export class CodeIndexOrchestrator {
       log.info("workspace scan cancelled", { workspacePath: this.workspacePath, mode })
       return
     }
+
+    const problem = batchErrors.find((error) => error instanceof EmbeddingProblem)
+    if (problem) throw problem
 
     if (this.overlay && batchErrors.length > 0) {
       throw batchErrors[0]

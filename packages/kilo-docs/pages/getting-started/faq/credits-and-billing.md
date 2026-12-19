@@ -10,32 +10,6 @@ This section contains questions about credits, billing, and pricing in Kilo Code
 
 ## Credits
 
-### Why am I seeing requests for "Codestral 2508"?
-
-Kilo Code uses Codestral 2508 (a model by Mistral AI) as the dedicated engine for our Autocomplete feature. It is optimized for speed and low latency, making it perfect for real-time code suggestions.
-
-#### Why is it running in the background?
-
-Because Autocomplete needs to be ready the moment you start typing, the model stays active in the background whenever the feature is enabled. This occurs even if you aren't currently using the Kilo Chat.
-
-#### How much does it cost?
-
-You can use Codestral for Autocomplete without consuming Kilo credits by adding your own Mistral Codestral API key via BYOK (Bring Your Own Key). Mistral offers a free tier for Codestral.
-
-**Setup Guide:** [Setting Up Mistral for Free Autocomplete](/docs/code-with-ai/features/autocomplete/mistral-setup)
-
-#### How to Disable These Requests
-
-If you prefer not to have background requests running, you can turn off the feature entirely:
-
-1. Open your **Kilo Settings**.
-2. Navigate to the **Autocomplete** tab.
-3. Toggle the feature to **Off**.
-
-{% callout type="note" %}
-Disabling this will stop all ghost-text suggestions in your editor.
-{% /callout %}
-
 ### Why do I have credits, but Kilo shows a low balance or warning?
 
 Kilo credits are not shared between Personal and Organization environments.
@@ -52,19 +26,51 @@ Use the environment selector dropdown to switch to the account that holds your c
 
 **In the CLI**
 
-Run:
+In the interactive TUI, run:
 
-```
+```bash
 /teams
 ```
 
-Then choose the environment you want to use.
+Then choose the environment you want to use. The organization switcher opens a browser when the selected organization requires fresh authorization or SSO.
+
+For a non-interactive shell, use the `kilo account` commands:
+
+```bash
+# Show the current account and environment
+kilo account status
+
+# Select an organization by ID
+kilo account select-organization <id>
+
+# Select an organization using a device-code challenge
+kilo account select-organization <id> --device
+
+# Switch back to your Personal account
+kilo account personal
+```
+
+`kilo account select-organization personal` is equivalent to `kilo account personal`.
+
+{% callout type="info" %}
+When you switch to Personal or to an organization with a cached or silently minted policy grant, the switch completes without opening a browser. When the organization requires fresh authorization or SSO, Kilo opens a browser, or shows an authorization challenge dialog in `/teams`. In headless, non-TTY, SSH, no-display Linux, browser-failure, or `--device` runs, Kilo automatically uses a device-code challenge and prints a verification URL and one-time code that you approve on another device with the same Kilo account.
+{% /callout %}
+
+Account policy restrictions still apply during switches: you cannot leave an organization that is required or locked by policy, and you cannot select a Personal account that is disabled.
+
+For more detail, see [Switch organizations](/docs/getting-started/setup-authentication#switch-organizations) and [Single sign-on (SSO)](/docs/collaborate/enterprise/sso).
 
 #### Why this happens
 
 Each environment maintains its own balance and usage tracking to ensure clear billing and access control. Switching environments ensures Kilo is using the correct credit pool.
 
 ## Billing
+
+### Which payment methods does Kilo accept?
+
+Kilo accepts cards, Apple Pay, Google Pay, Link, Klarna, stablecoins, and a range of regional methods such as iDEAL / Wero, Bancontact, Pix, and UPI. The checkout page shows the methods eligible for your location, currency, and purchase type. PayPal is not currently supported.
+
+See [Supported payment methods](/docs/getting-started/adding-credits#supported-payment-methods) for the full list.
 
 ### How do I add a VAT number to my invoices?
 

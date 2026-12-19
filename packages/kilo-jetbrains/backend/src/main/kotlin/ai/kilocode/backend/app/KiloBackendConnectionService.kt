@@ -1,8 +1,8 @@
 package ai.kilocode.backend.app
 
+import ai.kilocode.backend.cli.CliServer
 import ai.kilocode.backend.cli.KiloBackendHttpClients
 import ai.kilocode.backend.cli.KiloCliDataParser
-import ai.kilocode.backend.cli.CliServer
 import ai.kilocode.log.ChatLogSummary
 import ai.kilocode.log.KiloLog
 import ai.kilocode.jetbrains.api.client.DefaultApi
@@ -32,9 +32,11 @@ import java.util.concurrent.atomic.AtomicReference
 
 sealed class ConnectionState {
     data object Disconnected : ConnectionState()
+    data class Downloading(val percent: Int, val version: String, val platform: String) : ConnectionState()
     data object Connecting : ConnectionState()
     data class Connected(val port: Int, val password: String) : ConnectionState()
-    data class Error(val message: String, val details: String? = null) : ConnectionState()
+    /** [code] is the CLI's exit code when it exited before announcing a port. */
+    data class Error(val message: String, val details: String? = null, val code: Int? = null) : ConnectionState()
 }
 
 data class SseEvent(val type: String, val data: String)
@@ -63,6 +65,7 @@ class KiloConnectionService(
   private val onReconnect: () -> Unit,
   private val log: KiloLog,
   private val appLoadTimeoutMs: Long,
+  private val healthPollIntervalMs: Long = HEALTH_POLL_INTERVAL_MS,
 ) {
 
     constructor(
@@ -82,7 +85,14 @@ class KiloConnectionService(
         private const val HEARTBEAT_TIMEOUT_MS = 15_000L
         private const val HEALTH_POLL_INTERVAL_MS = 10_000L
         private const val RECONNECT_DELAY_MS = 250L
+        private const val SSE_CONNECT_TIMEOUT_MS = 5_000L
     }
+
+    // Test seams: expose reconnect scheduling and health-poll completion.
+    @Volatile internal var onScheduleReconnect: ((String) -> Unit)? = null
+    @Volatile internal var onHealthPollFinished: ((Boolean) -> Unit)? = null
+    // Test seam: runs after clients close, before any later disconnect publication.
+    @Volatile internal var afterClientsClosed: (() -> Unit)? = null
 
     private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val state: StateFlow<ConnectionState> = _state.asStateFlow()
@@ -104,7 +114,8 @@ class KiloConnectionService(
         private set
     var appLoadApi: DefaultApi? = null
         private set
-    private var appLoadClient: OkHttpClient? = null
+    var appLoadClient: OkHttpClient? = null
+        private set
     private var healthClient: OkHttpClient? = null
     /** Port the CLI server is listening on. Zero when disconnected. */
     var port = 0
@@ -118,6 +129,7 @@ class KiloConnectionService(
     private var healthJob: Job? = null
     private var processJob: Job? = null
     private var reconnectJob: Job? = null
+    private var timeoutJob: Job? = null
 
     /**
      * Open a connection to the CLI server.
@@ -142,7 +154,7 @@ class KiloConnectionService(
     }
 
     /**
-     * Kill the CLI process, re-extract the binary from JAR, and restart.
+     * Kill the CLI process, re-download the binary, and restart.
      *
      * Called under [KiloBackendAppService]'s mutex.
      */
@@ -151,7 +163,7 @@ class KiloConnectionService(
         teardown()
         log.info("reinstall: teardown complete — setting forceExtract flag")
         server.forceExtract = true
-        log.info("reinstall: spawning new CLI process (binary will be re-extracted)")
+        log.info("reinstall: spawning new CLI process (binary will be re-downloaded)")
         open()
         log.info("reinstall: open() returned — CLI process started with fresh binary")
     }
@@ -168,11 +180,16 @@ class KiloConnectionService(
         heartbeatJob?.cancel()
         healthJob?.cancel()
         processJob?.cancel()
+        timeoutJob?.cancel()
+        // Publish the disconnect before closing clients: a health poll woken by
+        // the client shutdown must not observe Connected and schedule a reconnect
+        // that could cancel the replacement CLI's SSE.
+        setState(ConnectionState.Disconnected)
         log.info("teardown: closing SSE event source")
         source.getAndSet(null)?.cancel()
         log.info("teardown: shutting down OkHttp clients")
         close()
-        setState(ConnectionState.Disconnected)
+        afterClientsClosed?.invoke()
         log.info("teardown: killing CLI process via ServerManager.stop()")
         server.stop()
         log.info("teardown: complete")
@@ -183,17 +200,22 @@ class KiloConnectionService(
         close()
         processJob?.cancel()
         healthJob?.cancel()
+        timeoutJob?.cancel()
 
         setState(ConnectionState.Connecting)
 
-        val result = server.init()
+        val result = server.init(
+            onProgress = { item -> setState(ConnectionState.Downloading(item.percent, item.version, item.platform)) },
+            onResolved = { setState(ConnectionState.Connecting) },
+        )
 
         if (result is CliServer.State.Error) {
-            setState(ConnectionState.Error(result.message, result.details))
+            setState(ConnectionState.Error(result.message, result.details, result.code))
             return
         }
 
         val ready = result as CliServer.State.Ready
+        setState(ConnectionState.Connecting)
         port = ready.port
         password = ready.password
 
@@ -222,6 +244,10 @@ class KiloConnectionService(
         val request = Request.Builder()
             .url("http://127.0.0.1:$port/global/event")
             .header("Accept", "text/event-stream")
+            // Forking replays the whole copied transcript as durable "sync" events on top of the
+            // ordinary ones. Nothing here consumes "sync" payloads, so this only spares the reader a
+            // duplicate event per copied message and part.
+            .header("x-kilo-sse-skip-fork-sync", "1")
             .build()
 
         val factory = EventSources.createFactory(
@@ -233,13 +259,30 @@ class KiloConnectionService(
         // Reset heartbeat timestamp before connecting so the watcher
         // doesn't fire against a stale timestamp from the old connection.
         lastEvent.set(System.currentTimeMillis())
-        source.set(factory.newEventSource(request, listener))
+        val src = factory.newEventSource(request, listener)
+        source.compareAndSet(null, src)
+        if (source.get() !== src) {
+            src.cancel()
+            return
+        }
         log.info("SSE: connecting to port $port")
+        timeoutJob?.cancel()
+        timeoutJob = cs.launch {
+            delay(SSE_CONNECT_TIMEOUT_MS)
+            if (source.get() !== src) return@launch
+            if (_state.value !is ConnectionState.Connecting) return@launch
+            log.warn("SSE: connection timed out - scheduling reconnect")
+            source.getAndSet(null)?.cancel()
+            scheduleReconnect()
+        }
     }
 
     private val listener = object : EventSourceListener() {
         override fun onOpen(src: EventSource, response: Response) {
+            source.compareAndSet(null, src)
             if (source.get() !== src) return
+            if (response.request.url.port != port) return
+            timeoutJob?.cancel()
             log.info("SSE: connected")
             setState(ConnectionState.Connected(port, password))
             lastEvent.set(System.currentTimeMillis())
@@ -261,21 +304,21 @@ class KiloConnectionService(
 
         override fun onClosed(src: EventSource) {
             if (source.get() !== src) return
+            timeoutJob?.cancel()
             log.info("SSE: stream closed — scheduling reconnect")
             scheduleReconnect()
         }
 
         override fun onFailure(src: EventSource, t: Throwable?, response: Response?) {
             if (source.get() !== src) return
-            val detail = when {
-                t != null -> t.stackTraceToString()
-                response != null -> response.body?.string()
-                else -> null
-            }?.trim()?.ifEmpty { null }
+            timeoutJob?.cancel()
+            val raw = response?.body?.string()?.trim()?.ifEmpty { null }
+            val body = raw?.let { ChatLogSummary.body(it) }
+            val detail = t?.stackTraceToString() ?: body
             if (t != null) {
-                log.warn("SSE: failure (${t.message}) — scheduling reconnect")
+                log.warn("SSE: failure (${t.message}) code=${response?.code} body=${body ?: "none"} — scheduling reconnect", t)
             } else {
-                log.warn("SSE: failure (HTTP ${response?.code}) — scheduling reconnect")
+                log.warn("SSE: failure (HTTP ${response?.code}) body=${body ?: "none"} — scheduling reconnect")
             }
             setState(ConnectionState.Error(t?.message ?: "SSE connection failed (HTTP ${response?.code})", detail))
             scheduleReconnect()
@@ -290,6 +333,7 @@ class KiloConnectionService(
     private fun scheduleReconnect() {
         if (disposed) return
         if (reconnectJob?.isActive == true) return
+        onScheduleReconnect?.invoke("reconnect")
         reconnectJob = cs.launch {
             delay(RECONNECT_DELAY_MS)
             if (!isActive) return@launch
@@ -317,6 +361,7 @@ class KiloConnectionService(
                 if (_state.value !is ConnectionState.Connected) continue
                 val elapsed = System.currentTimeMillis() - lastEvent.get()
                 if (elapsed > HEARTBEAT_TIMEOUT_MS) {
+                    ensureActive()
                     log.warn("SSE: heartbeat timeout (${elapsed}ms) — forcing reconnect")
                     source.getAndSet(null)?.cancel()
                     scheduleReconnect()
@@ -327,13 +372,18 @@ class KiloConnectionService(
 
     private fun healthLoop() = cs.launch(Dispatchers.IO) {
         while (isActive) {
-            delay(HEALTH_POLL_INTERVAL_MS)
-            if (_state.value !is ConnectionState.Connected) continue
-            val ok = checkHealth()
-            if (!ok && _state.value is ConnectionState.Connected) {
-                log.warn("Health check failed — forcing SSE reconnect")
-                source.getAndSet(null)?.cancel()
-                scheduleReconnect()
+            delay(healthPollIntervalMs)
+            try {
+                if (_state.value !is ConnectionState.Connected) continue
+                val ok = checkHealth()
+                ensureActive()
+                if (!ok && _state.value is ConnectionState.Connected) {
+                    log.warn("Health check failed — forcing SSE reconnect")
+                    source.getAndSet(null)?.cancel()
+                    scheduleReconnect()
+                }
+            } finally {
+                onHealthPollFinished?.invoke(!isActive)
             }
         }
     }
@@ -385,6 +435,7 @@ class KiloConnectionService(
         healthJob?.cancel()
         processJob?.cancel()
         reconnectJob?.cancel()
+        timeoutJob?.cancel()
         eventJob.cancel()
         queue.close()
         close()

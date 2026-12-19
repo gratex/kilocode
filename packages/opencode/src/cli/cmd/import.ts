@@ -1,21 +1,24 @@
 import type { Session as SDKSession, Message, Part } from "@kilocode/sdk/v2"
+import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { Session } from "@/session/session"
-import { MessageV2 } from "../../session/message-v2"
 import { CliError, effectCmd } from "../effect-cmd"
-import { Database } from "@/storage/db"
-import { SessionTable, MessageTable, PartTable } from "../../session/session.sql"
+import { Database } from "@opencode-ai/core/database/database"
+import { Storage } from "@/storage/storage" // kilocode_change
+import * as Visibility from "@/kilocode/session/visibility" // kilocode_change
+import { hasIngestOwnerRecord } from "@/kilocode/session/ingest-owner" // kilocode_change
+import { SessionTable, MessageTable, PartTable } from "@opencode-ai/core/session/sql"
 import { InstanceRef } from "@/effect/instance-ref"
 import { EOL } from "os"
 import path from "path"
-import { AppFileSystem } from "@opencode-ai/core/filesystem"
+import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Effect, Schema } from "effect"
 import * as Log from "@opencode-ai/core/util/log" // kilocode_change
 import type { InstanceContext } from "@/project/instance-context"
 
 const log = Log.create({ service: "import" }) // kilocode_change
 
-const decodeMessageInfo = Schema.decodeUnknownSync(MessageV2.Info)
-const decodePart = Schema.decodeUnknownSync(MessageV2.Part)
+const decodeMessageInfo = Schema.decodeUnknownSync(SessionV1.Info)
+const decodePart = Schema.decodeUnknownSync(SessionV1.Part)
 
 /** Discriminated union returned by the ShareNext API (GET /api/shares/:id/data) */
 export type ShareData =
@@ -26,9 +29,9 @@ export type ShareData =
   | { type: "model"; data: unknown }
 
 // kilocode_change start
-/** Extract share ID from a Kilo share URL like https://app.kilo.ai/s/abc123 */
+/** Extract share token from a Kilo share URL like https://app.kilo.ai/s/<jwt> */
 export function parseShareUrl(url: string): string | null {
-  const match = url.match(/^https?:\/\/app\.kilo\.ai\/s\/([a-zA-Z0-9_-]+)$/)
+  const match = url.match(/^https?:\/\/app\.kilo\.ai\/s\/([A-Za-z0-9_.-]+)$/)
   return match ? match[1] : null
 }
 // kilocode_change end
@@ -39,6 +42,17 @@ export function shouldAttachShareAuthHeaders(shareUrl: string, accountBaseUrl: s
   } catch {
     return false
   }
+}
+
+export function formatImportFileError(file: string, error: FSUtil.Error) {
+  if (error._tag === "PlatformError") {
+    if (error.reason._tag === "NotFound") return `File not found: ${file}`
+    if (error.reason._tag === "PermissionDenied") return `Failed to read file: Permission denied`
+    return `Failed to read file: ${error.message}`
+  }
+
+  const detail = error.cause instanceof Error ? error.cause.message : error.message
+  return `Invalid JSON in ${file}: ${detail}`
 }
 
 /**
@@ -117,6 +131,67 @@ export async function bootstrapImportedSessionIngest(
       warn(ingestBootstrapWarning(sessionId, error))
     })
 }
+
+type ImportRow = typeof SessionTable.$inferInsert & { id: Session.Info["id"] }
+
+export const storeImportedSession = Effect.fn("Cli.import.store")(function* (
+  row: ImportRow,
+  messages: ExportData["messages"],
+) {
+  const { db } = yield* Database.Service
+  const storage = yield* Storage.Service
+  const inserted = yield* db
+    .transaction(
+      (tx) =>
+        Effect.gen(function* () {
+          // A deleted session can still have an ingest owner.
+          if (yield* hasIngestOwnerRecord(storage, row.id)) return false
+          const stored = yield* tx
+            .insert(SessionTable)
+            .values(row)
+            .onConflictDoNothing({ target: SessionTable.id })
+            .returning({ id: SessionTable.id })
+            .get()
+          if (!stored) return false
+
+          for (const msg of messages) {
+            const msgInfo = decodeMessageInfo(msg.info)
+            const { id, sessionID: _, ...msgData } = msgInfo
+            const messageRow: typeof MessageTable.$inferInsert = {
+              id,
+              session_id: row.id,
+              time_created: msgInfo.time?.created ?? Date.now(),
+              data:
+                msgData.role === "user"
+                  ? { ...msgData, summary: msgData.summary && { ...msgData.summary, diffs: [...msgData.summary.diffs] } }
+                  : msgData,
+            }
+            yield* tx.insert(MessageTable).values(messageRow).run()
+
+            for (const part of msg.parts) {
+              const { id: partId, sessionID: _s, messageID: _m, ...partData } = decodePart(part)
+              yield* tx
+                .insert(PartTable)
+                .values({
+                  id: partId,
+                  message_id: id,
+                  session_id: row.id,
+                  data: partData,
+                })
+                .run()
+            }
+          }
+          return true
+        }),
+      { behavior: "immediate" },
+    )
+    .pipe(Effect.orDie)
+
+  if (!inserted) {
+    return yield* new CliError({ message: `Session ID already exists locally, import skipped: ${row.id}` })
+  }
+  yield* Visibility.forget(storage, row.id)
+})
 // kilocode_change end
 
 type ExportData = { info: SDKSession; messages: Array<{ info: Message; parts: Part[] }> }
@@ -138,7 +213,7 @@ export const ImportCommand = effectCmd({
 })
 
 const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: InstanceContext) {
-  const fs = yield* AppFileSystem.Service
+  const fs = yield* FSUtil.Service
 
   let exportData: ExportData | undefined
 
@@ -182,14 +257,9 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
     exportData = data
     // kilocode_change end
   } else {
-    exportData = (yield* fs.readJson(file).pipe(Effect.orElseSucceed(() => undefined))) as
-      | NonNullable<typeof exportData>
-      | undefined
-    if (!exportData) {
-      process.stdout.write(`File not found: ${file}`)
-      process.stdout.write(EOL)
-      return
-    }
+    exportData = (yield* fs
+      .readJson(file)
+      .pipe(Effect.mapError((error) => new CliError({ message: formatImportFileError(file, error) })))) as ExportData
   }
 
   if (!exportData) {
@@ -204,54 +274,10 @@ const runImport = Effect.fn("Cli.import.body")(function* (file: string, ctx: Ins
     directory: ctx.directory,
     path: path.relative(path.resolve(ctx.worktree), ctx.directory).replaceAll("\\", "/"),
   }) as Session.Info
-  const row = Session.toRow(info)
-  Database.use((db) =>
-    db
-      .insert(SessionTable)
-      .values(row)
-      .onConflictDoUpdate({
-        target: SessionTable.id,
-        set: { project_id: row.project_id, directory: row.directory, path: row.path },
-      })
-      .run(),
-  )
-
-  for (const msg of exportData.messages) {
-    const msgInfo = decodeMessageInfo(msg.info) as MessageV2.Info
-    const { id, sessionID: _, ...msgData } = msgInfo
-    Database.use((db) =>
-      db
-        .insert(MessageTable)
-        .values({
-          id,
-          session_id: row.id,
-          time_created: msgInfo.time?.created ?? Date.now(),
-          data: msgData,
-        })
-        .onConflictDoNothing()
-        .run(),
-    )
-
-    for (const part of msg.parts) {
-      const partInfo = decodePart(part) as MessageV2.Part
-      const { id: partId, sessionID: _s, messageID, ...partData } = partInfo
-      Database.use((db) =>
-        db
-          .insert(PartTable)
-          .values({
-            id: partId,
-            message_id: messageID,
-            session_id: row.id,
-            data: partData,
-          })
-          .onConflictDoNothing()
-          .run(),
-      )
-    }
-  }
+  yield* storeImportedSession(Session.toRow(info), exportData.messages)
 
   // kilocode_change start
-  yield* Effect.promise(() => bootstrapImportedSessionIngest(exportData!.info.id))
+  yield* Effect.promise(() => bootstrapImportedSessionIngest(info.id))
   // kilocode_change end
 
   process.stdout.write(`Imported session: ${exportData.info.id}`)

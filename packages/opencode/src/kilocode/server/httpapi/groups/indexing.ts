@@ -8,6 +8,7 @@ import {
   WorkspaceRoutingQuery,
 } from "@/server/routes/instance/httpapi/middleware/workspace-routing"
 import { described } from "@/server/routes/instance/httpapi/groups/metadata"
+import { AccountUnavailable } from "@/kilocode/account/wire"
 
 export { IndexingStatusInfo, IndexingStatusState, IndexingWarningInfo } from "@/kilocode/indexing-event"
 
@@ -26,9 +27,13 @@ export const KiloEmbeddingModelCatalog = Schema.Struct({
 }).annotate({ identifier: "KiloEmbeddingModelCatalog" })
 
 const root = "/indexing"
+const IndexingConsent = Schema.Struct({
+  enabled: Schema.Boolean,
+})
 
 export const IndexingPaths = {
   status: `${root}/status`,
+  consent: `${root}/consent`,
   models: `${root}/models`,
   warnings: `${root}/warnings`,
 } as const
@@ -62,11 +67,25 @@ export const IndexingApi = HttpApi.make("indexing")
         HttpApiEndpoint.get("models", IndexingPaths.models, {
           query: WorkspaceRoutingQuery,
           success: described(KiloEmbeddingModelCatalog, "Kilo embedding model catalog"),
+          error: AccountUnavailable,
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "indexing.models",
             summary: "List Kilo embedding models",
             description: "Retrieve the embedding models available through the active Kilo account.",
+          }),
+        ),
+      )
+      .add(
+        HttpApiEndpoint.put("consent", IndexingPaths.consent, {
+          query: WorkspaceRoutingQuery,
+          payload: IndexingConsent,
+          success: described(IndexingStatusInfo, "Indexing status"),
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "indexing.consent",
+            summary: "Set indexing consent",
+            description: "Set machine-local code indexing consent for the active project.",
           }),
         ),
       )

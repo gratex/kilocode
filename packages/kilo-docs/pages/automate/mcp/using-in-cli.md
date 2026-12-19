@@ -69,7 +69,7 @@ Local MCP servers run on your machine and communicate via standard input/output.
 | `command` | Array | Yes | Command and arguments to run the MCP server. |
 | `environment` | Object | No | Environment variables to set when running the server. |
 | `enabled` | Boolean | No | Enable or disable the MCP server on startup. |
-| `timeout` | Number | No | Timeout in ms for fetching tools from the MCP server. Default: 5000. |
+| `timeout` | Number | No | Timeout in ms for fetching tools from the MCP server. Default: 30000. |
 
 ### Remote Servers
 
@@ -98,7 +98,7 @@ Remote MCP servers are accessed over HTTP/HTTPS. Set `type` to `"remote"`.
 | `url` | String | Yes | URL of the remote MCP server. |
 | `enabled` | Boolean | No | Enable or disable the MCP server on startup. |
 | `headers` | Object | No | HTTP headers to send with requests. |
-| `timeout` | Number | No | Timeout in ms for fetching tools from the MCP server. Default: 5000. |
+| `timeout` | Number | No | Timeout in ms for fetching tools from the MCP server. Default: 30000. |
 
 ## Managing MCP Servers
 
@@ -109,6 +109,8 @@ You can manage MCP servers from the CLI:
 | `kilo mcp list` | List all configured MCP servers |
 | `kilo mcp add` | Add an MCP server |
 | `kilo mcp auth` | Authenticate with an MCP server |
+| `kilo mcp logout [name]` | Remove OAuth credentials for an MCP server |
+| `kilo mcp debug <name>` | Debug OAuth connection for an MCP server |
 
 Inside the interactive TUI, use the `/mcps` slash command to toggle MCP servers on or off.
 
@@ -164,6 +166,8 @@ Add the test MCP server for development:
 MCP tools use the same permission system as built-in tools (`allow`, `ask`, `deny`). Each MCP tool's permission key is its namespaced name: `{server}_{tool}` (e.g. `github_create_pull_request`). You can use glob patterns like `github_*` for broad rules.
 
 For full details and examples, see [MCP Tool Permissions](/docs/automate/mcp/using-in-kilo-code#auto-approve-tools).
+
+Connected servers can also add usage instructions to the model context and expose resources, including parameterized resource templates. See [Server instructions and resources](/docs/automate/mcp/using-in-kilo-code#server-instructions-and-resources).
 
 ## Environment Variables
 

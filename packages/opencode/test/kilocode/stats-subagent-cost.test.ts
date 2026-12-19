@@ -3,11 +3,15 @@
 // tool propagates each child session's total cost up to the parent's
 // tool-wrapper assistant message (#6321).
 
-import { describe, expect } from "bun:test"
+import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { SessionProjector } from "@opencode-ai/core/session/projector"
+import { describe, expect, spyOn } from "bun:test"
 import { Effect } from "effect"
-import { aggregateSessionStats } from "../../src/cli/cmd/stats"
+import { Database } from "@opencode-ai/core/database/database"
+import { aggregateSessionStats, displayStats } from "../../src/cli/cmd/stats"
 import { MessageV2 } from "../../src/session/message-v2"
-import { ProviderID, ModelID } from "../../src/provider/schema"
+import { ProviderV2 } from "@opencode-ai/core/provider"
+import { ModelV2 } from "@opencode-ai/core/model"
 import { Session } from "../../src/session/session"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import * as Log from "@opencode-ai/core/util/log"
@@ -15,11 +19,11 @@ import { testEffect } from "../lib/effect"
 
 void Log.init({ print: false })
 
-const it = testEffect(Session.defaultLayer)
+const it = testEffect(LayerNode.compile(LayerNode.group([Session.node, SessionProjector.node, Database.node])))
 
 const ref = {
-  providerID: ProviderID.make("test"),
-  modelID: ModelID.make("test-model"),
+  providerID: ProviderV2.ID.make("test"),
+  modelID: ModelV2.ID.make("test-model"),
 }
 
 function assistant(sessionID: SessionID, parentID: MessageID, cost: number): MessageV2.Assistant {
@@ -116,6 +120,23 @@ describe("stats subagent cost", () => {
         expect(model.messages).toBe(2)
         expect(model.tokens.input).toBe(20)
         expect(model.tokens.output).toBe(10)
+        expect(model.cost).toBeCloseTo(1.5, 6)
+
+        stats.visibility = { status: "restricted" }
+        const log = spyOn(console, "log").mockImplementation(() => undefined)
+        const lines = (() => {
+          try {
+            displayStats(stats, undefined, Infinity)
+            return log.mock.calls.flat().join("\n")
+          } finally {
+            log.mockRestore()
+          }
+        })()
+        expect(lines).toContain("Input Tokens")
+        expect(lines).toContain("Output Tokens")
+        expect(lines).not.toContain("$")
+        expect(lines).not.toContain("Cost")
+        expect(stats.totalCost).toBeCloseTo(1.5, 6)
         expect(model.cost).toBeCloseTo(1.5, 6)
       }),
     { git: true },

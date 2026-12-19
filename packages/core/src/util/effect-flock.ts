@@ -4,8 +4,9 @@ import { randomUUID } from "crypto"
 import { Context, Effect, Function, Layer, Option, Schedule, Schema } from "effect"
 import type { FileSystem, Scope } from "effect"
 import type { PlatformError } from "effect/PlatformError"
-import { AppFileSystem } from "../filesystem"
+import { FSUtil } from "../fs-util"
 import { Global } from "../global"
+import { makeGlobalNode } from "../effect/app-node"
 import { Hash } from "./hash"
 
 export namespace EffectFlock {
@@ -23,7 +24,7 @@ export namespace EffectFlock {
 
   class ReleaseError extends Schema.TaggedErrorClass<ReleaseError>()("ReleaseError", {
     detail: Schema.String,
-    cause: Schema.optional(Schema.Defect),
+    cause: Schema.optional(Schema.Defect()),
   }) {
     override get message() {
       return this.detail
@@ -93,11 +94,11 @@ export namespace EffectFlock {
 
   const isPathGone = (e: PlatformError) => e.reason._tag === "NotFound" || e.reason._tag === "Unknown"
 
-  export const layer: Layer.Layer<Service, never, Global.Service | AppFileSystem.Service> = Layer.effect(
+  const layer: Layer.Layer<Service, never, Global.Service | FSUtil.Service> = Layer.effect(
     Service,
     Effect.gen(function* () {
       const global = yield* Global.Service
-      const fs = yield* AppFileSystem.Service
+      const fs = yield* FSUtil.Service
       const lockRoot = path.join(global.state, "locks")
       const hostname = os.hostname()
       const ensuredDirs = new Set<string>()
@@ -112,16 +113,40 @@ export namespace EffectFlock {
 
       const forceRemove = (target: string) => fs.remove(target, { recursive: true }).pipe(Effect.ignore)
 
-      /** Atomic mkdir — returns true if created, false if already exists, dies on other errors. */
-      const atomicMkdir = (dir: string) =>
-        fs.makeDirectory(dir, { mode: 0o700 }).pipe(
+      // kilocode_change start - NTFS can reject mkdir while the previous owner's directory is pending deletion
+      /** Atomic mkdir — returns true if created, false if already exists. */
+      const atomicMkdir = (dir: string) => {
+        const make = fs.makeDirectory(dir, { mode: 0o700 }).pipe(
           Effect.as(true),
           Effect.catchIf(
-            (e) => e.reason._tag === "AlreadyExists",
+            (err) => err.reason._tag === "AlreadyExists",
             () => Effect.succeed(false),
           ),
-          Effect.orDie,
         )
+        const attempt = (retry: boolean): Effect.Effect<boolean, NotAcquired> =>
+          make.pipe(
+            Effect.catch((err) => {
+              const cause = err.reason.cause
+              if (
+                process.platform !== "win32" ||
+                !cause ||
+                typeof cause !== "object" ||
+                !("code" in cause) ||
+                cause.code !== "EPERM"
+              ) {
+                return Effect.die(err)
+              }
+              return fs.stat(dir).pipe(
+                Effect.matchEffect({
+                  onFailure: (stat) => (retry && stat.reason._tag === "NotFound" ? attempt(false) : Effect.die(err)),
+                  onSuccess: (info) => (info.type === "Directory" ? Effect.fail(new NotAcquired()) : Effect.die(err)),
+                }),
+              )
+            }),
+          )
+        return attempt(true)
+      }
+      // kilocode_change end
 
       /** Write with exclusive create — compromised error if file already exists. */
       const exclusiveWrite = (filePath: string, content: string, lockDir: string, detail: string) =>
@@ -279,5 +304,5 @@ export namespace EffectFlock {
     }),
   )
 
-  export const defaultLayer = layer.pipe(Layer.provide(AppFileSystem.defaultLayer), Layer.provide(Global.layer))
+  export const node = makeGlobalNode({ service: Service, layer: layer, deps: [Global.node, FSUtil.node] })
 }

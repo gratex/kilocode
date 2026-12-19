@@ -4,6 +4,8 @@ import type { AgentBuilderPreviewResponse, Model, Provider } from "@kilocode/sdk
 import { previewAgent, saveAgent, type AgentPayload, type Scope, type Snapshot } from "../../../client"
 import { useConfig } from "../../../context/config"
 import { clean, friendly, sorted, toMode, toolCapabilities, toolName } from "../../../shared/utils"
+import { addRule, removeRule, split } from "./agent-permissions"
+import { available, choices } from "./models"
 import {
   defaults,
   defs,
@@ -41,12 +43,6 @@ export const snippets = [
   "Inspect relevant files first, then summarize the root cause before editing.",
   "Run the smallest relevant validation checks and report any remaining failures.",
 ]
-
-function order(a: Provider, b: Provider) {
-  if (a.id === "kilo") return -1
-  if (b.id === "kilo") return 1
-  return a.name.localeCompare(b.name)
-}
 
 function same(item: Item, ref: Favorite) {
   if (item.provider.id === ref.providerID && item.model.id === ref.modelID) return true
@@ -107,29 +103,6 @@ function source(item: AgentItem) {
   return undefined
 }
 
-function split(input: unknown) {
-  const entries = Object.entries(perms(input))
-  return {
-    tools: sorted(entries.filter(([, value]) => value === "allow").map(([key]) => key)),
-    permission: Object.fromEntries(entries.filter(([, value]) => value !== "allow")) as Permission,
-  }
-}
-
-function perms(input: unknown): Permission {
-  if (!Array.isArray(input)) return record(input) as Permission
-  return input.reduce((result, item) => {
-    const rule = record(item)
-    const tool = string(rule.permission)
-    const action = string(rule.action)
-    if (!tool || !action) return result
-    const pattern = string(rule.pattern) || "*"
-    if (pattern === "*") return { ...result, [tool]: action }
-    const cur = result[tool]
-    const map = cur && typeof cur === "object" && !Array.isArray(cur) ? cur : {}
-    return { ...result, [tool]: { ...map, [pattern]: action } }
-  }, {} as Permission)
-}
-
 export function agentMeta(data: Snapshot, id: string) {
   return (data.overlay.collections.agent ?? []).find((entry) => entry.key === id)
 }
@@ -177,15 +150,7 @@ export function useAgentBuilder(agent?: Accessor<string | undefined>) {
   const [search, setSearch] = createSignal("")
   const [chosen, setChosen] = createSignal<string[]>([])
 
-  const providers = createMemo(() => {
-    const data = snap()
-    if (!data) return []
-    const ids = new Set([...Object.keys(data.effective.provider ?? {}), ...data.providers.connected])
-    return data.providers.all
-      .filter((provider) => ids.has(provider.id))
-      .filter((provider) => Object.keys(provider.models).length > 0)
-      .sort(order)
-  })
+  const providers = createMemo(() => available(snap()))
 
   const all = createMemo(() => {
     return providers().flatMap((provider) =>
@@ -199,23 +164,7 @@ export function useAgentBuilder(agent?: Accessor<string | undefined>) {
 
   const favorites = createMemo(() => snap()?.modelState.favorite ?? [])
   const fav = (item: Item) => favorites().some((ref) => same(item, ref))
-  const models = createMemo(() => {
-    const term = picker().trim().toLowerCase()
-    return all()
-      .filter((item) => {
-        if (!term) return true
-        return `${item.id} ${item.model.name} ${item.provider.name}`.toLowerCase().includes(term)
-      })
-      .sort((a, b) => {
-        const ranked = Number(fav(b)) - Number(fav(a))
-        if (ranked !== 0) return ranked
-        const named = a.model.name.localeCompare(b.model.name)
-        if (named !== 0) return named
-        const provider = a.provider.name.localeCompare(b.provider.name)
-        if (provider !== 0) return provider
-        return a.id.localeCompare(b.id)
-      })
-  })
+  const models = createMemo(() => choices(picker(), all(), fav))
   const item = (value: unknown) => {
     if (typeof value !== "string") return undefined
     return all().find((model) => model.id === value || `${model.model.providerID}/${model.model.id}` === value)
@@ -437,36 +386,15 @@ export function useAgentBuilder(agent?: Accessor<string | undefined>) {
       return
     }
     const tool = permTool()
-    const next = { ...permission() }
-    const cur = next[tool]
-    const map: Record<string, unknown> = cur && typeof cur === "object" && !Array.isArray(cur) ? { ...cur } : {}
-    map[pattern] = permAction()
-    next[tool] = map
-    setPermission(next)
+    const base: PermissionAction | undefined = tools().includes(tool) ? "allow" : undefined
+    setTools(tools().filter((item) => item !== tool))
+    setPermission(addRule(permission(), tool, pattern, permAction(), base))
     close()
   }
 
   function removePermission(item: AgentPermissionRule) {
     if (!guard()) return
-    const next = { ...permission() }
-    if (item.pattern === "*") {
-      const map = { ...record(next[item.tool]) }
-      if (Object.keys(map).length) {
-        delete map["*"]
-        if (Object.keys(map).length) next[item.tool] = map
-        else delete next[item.tool]
-        setPermission(next)
-        return
-      }
-      delete next[item.tool]
-      setPermission(next)
-      return
-    }
-    const map = { ...record(next[item.tool]) }
-    delete map[item.pattern]
-    if (Object.keys(map).length) next[item.tool] = map
-    else delete next[item.tool]
-    setPermission(next)
+    setPermission(removeRule(permission(), item))
   }
 
   function insert(value: string) {

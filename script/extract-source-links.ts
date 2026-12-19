@@ -44,12 +44,18 @@ const EXCLUDE_PATTERNS = [
   /^https?:\/\/synthetic\.new/,
   // API endpoints (not user-facing)
   /^https?:\/\/api\.kilo\.ai\/api\//,
+  /^https:\/\/(?:staging-)?app\.kilo\.ai\/api\/profile\/?$/, // kilocode_change - authenticated profile API
+  /^https:\/\/uts(?:-staging)?\.kiloapps\.io\/?$/, // kilocode_change - token issuer origins
+  /^https?:\/\/(?:staging-)?ai-gateway\.kilo\.ai\/api\/v1\/?$/, // kilocode_change - gateway API base, not a docs link
+  /^https:\/\/events\.kiloapps\.io\/?$/, // kilocode_change - Event Service receiver origin, not a docs link
   /^https?:\/\/supermassive-black-hole\.kiloapps\.io\/v1\/session-export\//, // kilocode_change
   /^https?:\/\/ingest\.kilosessions\.ai/,
   /^https?:\/\/api\.openai\.com/,
   /^https?:\/\/api\.github\.com/,
   /^https?:\/\/api\.githubcopilot\.com/,
   /^https?:\/\/[^/]+\.openai\.azure\.com\/openai/, // kilocode_change
+  /^https?:\/\/cognitiveservices\.azure\.com\//, // kilocode_change - Azure CLI OAuth scope, not a link
+  /^https?:\/\/ai\.azure\.com\//, // kilocode_change - Azure CLI OAuth scope, not a link
   /^https?:\/\/api\.cloudflare\.com/,
   /^https?:\/\/api\.releases\.hashicorp\.com/,
   /^https?:\/\/auth\.openai\.com/,

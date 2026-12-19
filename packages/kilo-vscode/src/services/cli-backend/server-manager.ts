@@ -6,7 +6,8 @@ import * as path from "path"
 import * as vscode from "vscode"
 import { resolveLocalBwrapEnv, resolveTreeSitterEnv } from "./cli-resources"
 import { t } from "./i18n"
-import { parseServerPort } from "./server-utils"
+import { ensureServerCwd, scanServerPort } from "./server-utils"
+import { organizationEnv, WORKSPACE_ORGANIZATION_KEY } from "./workspace-organization"
 
 export interface ServerInstance {
   port: number
@@ -15,9 +16,10 @@ export interface ServerInstance {
 }
 
 const STARTUP_TIMEOUT_SECONDS = 30
+const STARTUP_OUTPUT_LIMIT = 1024
 
 type WorkspaceFolderLike = { uri: { fsPath: string } }
-type ServerExitListener = (code: number | null) => void
+type ServerExitListener = (code: number | null, signal: NodeJS.Signals | null) => void
 
 export function resolveServerCwd(folders: readonly WorkspaceFolderLike[] | undefined, storage: string): string {
   return folders?.[0]?.uri.fsPath ?? storage
@@ -29,7 +31,16 @@ export function resolveIndexingEnv(folders: readonly WorkspaceFolderLike[] | und
 }
 
 export function resolveManagedServerEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...env, KILO_DISABLE_CHANNEL_DB: "true" }
+  return {
+    ...env,
+    KILO_DISABLE_CHANNEL_DB: "true",
+    // VS Code does not consume the backend's file.watcher.updated events.
+    KILO_EXPERIMENTAL_DISABLE_FILEWATCHER: "true",
+  }
+}
+
+export function resolveClaudeMigrationEnv(env: NodeJS.ProcessEnv, enabled: boolean): string {
+  return env.KILO_EXPERIMENTAL_CLAUDE_MIGRATION ?? String(enabled)
 }
 
 export class ServerManager {
@@ -39,7 +50,16 @@ export class ServerManager {
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly onExit?: ServerExitListener,
+    private readonly env?: () => Promise<Record<string, string>>,
   ) {}
+
+  /**
+   * The live CLI process, or null before start and after exit. Its identity is stable while one process serves and
+   * changes only when a replacement process starts.
+   */
+  getInstance(): ServerInstance | null {
+    return this.instance
+  }
 
   /**
    * Get or start the server instance
@@ -84,15 +104,19 @@ export class ServerManager {
     console.log("[Kilo New] ServerManager: 📄 CLI isFile:", stat.isFile())
     console.log("[Kilo New] ServerManager: 📄 CLI mode (octal):", (stat.mode & 0o777).toString(8))
 
+    const extraEnv = await this.env?.()
+    const folders = vscode.workspace.workspaceFolders
+    const spawnCwd = resolveServerCwd(folders, this.context.globalStorageUri.fsPath)
+    ensureServerCwd(spawnCwd)
+    const inheritedEnv = { ...process.env, ...extraEnv }
     return new Promise((resolve, reject) => {
       console.log("[Kilo New] ServerManager: 🎬 Spawning CLI process:", cliPath, ["serve", "--port", "0"])
       const cfg = vscode.workspace.getConfiguration("kilo-code.new")
       const claudeCompat = cfg.get<boolean>("claudeCodeCompat", false)
-      // Pin cwd so the CLI doesn't inherit the extension host's cwd ("/" under F5 debug)
-      // or "$HOME" in empty VS Code windows.
-      const folders = vscode.workspace.workspaceFolders
-      const spawnCwd = resolveServerCwd(folders, this.context.globalStorageUri.fsPath)
-      fs.mkdirSync(spawnCwd, { recursive: true })
+      const claudeMigration = resolveClaudeMigrationEnv(
+        inheritedEnv,
+        cfg.get<boolean>("experimental.claudeMigration", false),
+      )
       const indexingEnv = resolveIndexingEnv(folders)
       const localCli =
         this.context.extensionMode === vscode.ExtensionMode.Development ||
@@ -131,21 +155,29 @@ export class ServerManager {
           // See oven-sh/bun#18265 and Jarred's workaround note in #21560.
           MIMALLOC_PURGE_DELAY: "0",
           KILO_SERVER_PASSWORD: password,
+          // The CLI watches this PID and exits if the extension host is hard-killed without a
+          // chance to run dispose(), so it is never orphaned. See parent-watchdog.ts.
+          KILO_PARENT_PID: String(process.pid),
           KILO_CLIENT: "vscode",
           KILO_ENABLE_QUESTION_TOOL: "true",
           KILOCODE_FEATURE: "vscode-extension",
           ...indexingEnv,
-          KILO_TELEMETRY_LEVEL: vscode.env.isTelemetryEnabled ? "all" : "off",
+          ...organizationEnv(this.context.workspaceState.get(WORKSPACE_ORGANIZATION_KEY)),
           KILO_APP_NAME: "kilo-code",
           KILO_EDITOR_NAME: vscode.env.appName,
           KILO_PLATFORM: "vscode",
           KILO_MACHINE_ID: vscode.env.machineId,
           KILO_APP_VERSION: this.context.extension.packageJSON.version,
           KILO_VSCODE_VERSION: vscode.version,
+          KILOCODE_VERSION: this.context.extension.packageJSON.version,
           KILOCODE_EDITOR_NAME: `${vscode.env.appName} ${vscode.version}`,
           ...(!claudeCompat && { KILO_DISABLE_CLAUDE_CODE: "true" }),
           ...resolveTreeSitterEnv(this.context.extensionPath),
           ...bwrapEnv,
+          ...extraEnv,
+          KILO_CLI_TOKEN_ISSUER: undefined,
+          KILO_TELEMETRY_HOST_DISABLED: vscode.env.isTelemetryEnabled ? "0" : "1",
+          KILO_EXPERIMENTAL_CLAUDE_MIGRATION: claudeMigration,
         },
         stdio: ["ignore", "pipe", "pipe"],
         detached: true,
@@ -153,13 +185,16 @@ export class ServerManager {
       console.log("[Kilo New] ServerManager: 📦 Process spawned with PID:", serverProcess.pid)
 
       let resolved = false
+      let output = ""
       const stderrLines: string[] = []
 
       serverProcess.stdout?.on("data", (data: Buffer) => {
-        const output = data.toString()
-        console.log("[Kilo New] ServerManager: 📥 CLI Server stdout:", output)
+        const chunk = data.toString()
+        console.log("[Kilo New] ServerManager: 📥 CLI Server stdout:", chunk)
 
-        const port = parseServerPort(output)
+        const state = scanServerPort(output, chunk, STARTUP_OUTPUT_LIMIT)
+        output = state.output
+        const port = state.port
         if (port !== null && !resolved) {
           resolved = true
           console.log("[Kilo New] ServerManager: 🎯 Port detected:", port)
@@ -173,25 +208,47 @@ export class ServerManager {
         stderrLines.push(errorOutput)
       })
 
-      serverProcess.on("error", (error) => {
-        console.error("[Kilo New] ServerManager: ❌ Process error:", error)
+      serverProcess.on("error", (err: NodeJS.ErrnoException) => {
+        console.error("[Kilo New] ServerManager: ❌ Process error:", err)
         if (!resolved) {
-          reject(error)
+          const spawnErr = err as NodeJS.ErrnoException & { spawnargs?: string[] }
+          const code = err.code || err.name || "UNKNOWN"
+          const header = t("server.spawnFailed", { code })
+          const lines = [
+            `Error: ${err.message}`,
+            ...(err.code ? [`Code: ${err.code}`] : []),
+            ...(err.errno !== undefined ? [`Errno: ${err.errno}`] : []),
+            ...(err.syscall ? [`Syscall: ${err.syscall}`] : []),
+            ...(err.path ? [`Path: ${err.path}`] : []),
+            ...(Array.isArray(spawnErr.spawnargs) ? [`Spawn args: ${JSON.stringify(spawnErr.spawnargs)}`] : []),
+          ]
+          const { userMessage, userDetails } = toErrorMessage(header, [...lines, ...stderrLines], cliPath)
+          reject(new ServerStartupError(userMessage, userDetails))
         }
       })
 
-      serverProcess.on("exit", (code) => {
-        console.log("[Kilo New] ServerManager: 🛑 Process exited with code:", code)
+      serverProcess.on("exit", (code, signal) => {
+        console.warn("[Kilo New] ServerManager: 🛑 Process exited:", { code, signal })
         if (this.instance?.process === serverProcess) {
           this.instance = null
-          this.onExit?.(code)
+          this.onExit?.(code, signal)
         }
         if (!resolved) {
-          const { userMessage, userDetails } = toErrorMessage(
-            t("server.processExited", { code: code ?? "null" }),
-            stderrLines,
-            cliPath,
-          )
+          if (code === MOVED_EXIT_CODE) {
+            // `exit` can fire before stderr drains; `close` follows once it has, so the CLI's
+            // full message (restore address, backup folder) reaches the details.
+            serverProcess.once("close", () => {
+              const moved = movedError(code, stderrLines, cliPath)
+              if (!moved) return
+              reject(new ServerStartupError(moved.userMessage, moved.userDetails))
+              notifyMoved()
+            })
+            return
+          }
+          const msg = signal
+            ? t("server.processSignaled", { signal })
+            : t("server.processExited", { code: code ?? "unknown" })
+          const { userMessage, userDetails } = toErrorMessage(msg, stderrLines, cliPath)
           reject(new ServerStartupError(userMessage, userDetails))
         }
       })
@@ -343,6 +400,31 @@ export function buildProxyEnv(): Record<string, string> {
     env.no_proxy = ""
   }
   return env
+}
+
+// The bundled CLI exits with this code when Kilo v2 has taken over this machine
+// (`<XDG data home>/kilo/v2-install.json` exists). Owned by packages/opencode/src/kilocode/cli/moved.ts.
+const MOVED_EXIT_CODE = 78
+const RESTORE_URL = "https://kilo.ai/docs/getting-started/restore-v1"
+
+/**
+ * The startup error for a CLI that stopped because the machine moved to Kilo v2, or undefined for any other exit.
+ * The CLI's own stderr (restore address and backup folder) stays in the details.
+ */
+export function movedError(code: number | null, stderr: string[], cliPath?: string) {
+  if (code !== MOVED_EXIT_CODE) return
+  const msg = t("server.movedToV2")
+  const lines = stderr.some((line) => line.includes(RESTORE_URL)) ? stderr : [...stderr, RESTORE_URL]
+  const result = toErrorMessage(msg, lines, cliPath)
+  return { userMessage: msg, userDetails: result.userDetails }
+}
+
+function notifyMoved() {
+  const open = t("server.movedToV2.restore")
+  void vscode.window.showErrorMessage(t("server.movedToV2"), open).then((choice) => {
+    if (choice !== open) return
+    void vscode.env.openExternal(vscode.Uri.parse(RESTORE_URL))
+  })
 }
 
 export function toErrorMessage(

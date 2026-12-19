@@ -1,5 +1,6 @@
 package ai.kilocode.client.session.views
 
+import ai.kilocode.client.util.edtWait
 import ai.kilocode.client.session.ui.style.SessionEditorStyle
 import ai.kilocode.client.session.ui.style.SessionUiStyle
 import ai.kilocode.client.ui.UiStyle
@@ -44,6 +45,19 @@ class LoginRequiredViewTest : BasePlatformTestCase() {
             assertNotNull("Description should update to second message", after)
             val stale = findAll<JBTextArea>(view).firstOrNull { it.text == "First message." }
             assertNull("Old description text should not remain", stale)
+        }
+    }
+
+    fun `test signed out show replaces the title and a later sign in prompt restores it`() {
+        edt {
+            val view = LoginRequiredView(openProfile = {}, dismiss = {})
+            view.show("Sign in again.", signedOut = true)
+            val title = findAll<JBTextArea>(view).firstOrNull { it.text == "You've been signed out of Kilo" }
+            assertNotNull("Signed-out title should be shown", title)
+
+            // The same retained title component goes back to the sign-in prompt.
+            view.show("Sign in required.")
+            assertEquals("You need to sign in to use this model", title!!.text)
         }
     }
 
@@ -166,7 +180,7 @@ class LoginRequiredViewTest : BasePlatformTestCase() {
         }
     }
 
-    fun `test description uses hintFont not editor font family`() {
+    fun `test description uses secondary font not editor font family`() {
         edt {
             val view = LoginRequiredView(openProfile = {}, dismiss = {})
             view.show("Sign in required.")
@@ -179,18 +193,13 @@ class LoginRequiredViewTest : BasePlatformTestCase() {
                 "Description font should not use editor font family",
                 desc!!.font.name == "Courier New",
             )
-            assertEquals("Description font should equal hintFont", style.hintFont, desc.font)
+            assertEquals("Description font should equal secondary text font", SessionUiStyle.Text.Secondary.font(style), desc.font)
         }
     }
 
     // ------ helpers ------
 
-    private fun <T> edt(block: () -> T): T {
-        var result: T? = null
-        ApplicationManager.getApplication().invokeAndWait { result = block() }
-        @Suppress("UNCHECKED_CAST")
-        return result as T
-    }
+    private fun <T> edt(block: () -> T): T = edtWait(block)
 
     private inline fun <reified T> findAll(root: Container): List<T> =
         findAllCls(root, T::class.java)

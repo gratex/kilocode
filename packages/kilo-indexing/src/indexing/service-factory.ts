@@ -1,8 +1,8 @@
-import type { Ignore } from "ignore"
 import path from "path"
 
 import { getDefaultModelId } from "./model-registry"
 import { resolveEmbeddingProfile } from "./embedding-profile"
+import { EmbeddingProblem } from "./shared/embedding-problem"
 
 import { OpenAiEmbedder } from "./embedders/openai"
 import { KiloEmbedder } from "./embedders/kilo"
@@ -16,25 +16,50 @@ import { OpenRouterEmbedder } from "./embedders/openrouter"
 import { VoyageEmbedder } from "./embedders/voyage"
 import { QdrantVectorStore } from "./vector-store/qdrant-client"
 import { LanceDBVectorStore } from "./vector-store/lancedb-vector-store"
-import { codeParser, DirectoryScanner, FileWatcher } from "./processors"
-import type { ICodeParser, IEmbedder, IFileWatcher, IVectorStore } from "./interfaces"
+import { CodeParser, DirectoryScanner, FileWatcher } from "./processors"
+import type {
+  AvailableEmbedders,
+  EmbeddingTransport,
+  ICodeParser,
+  IEmbedder,
+  IFileWatcher,
+  IVectorStore,
+} from "./interfaces"
 import type { CodeIndexConfigManager } from "./config-manager"
 import type { CacheManager } from "./cache-manager"
 import type { IndexingTelemetryMeta, IndexingTelemetryReporter } from "./interfaces/telemetry"
 import {
-  BATCH_SEGMENT_THRESHOLD,
   DEFAULT_VECTOR_STORE,
   OLLAMA_EMBEDDER_REQUEST_TIMEOUT_MS,
   REMOTE_EMBEDDER_VALIDATION_TIMEOUT_MS,
 } from "./constants"
 import { Log } from "../util/log"
+import type { IgnoreMatcher } from "./shared/load-ignore"
 
 const log = Log.create({ service: "indexing-factory" })
 
-function timeout(provider: string): number {
-  if (provider === "ollama") return OLLAMA_EMBEDDER_REQUEST_TIMEOUT_MS
-  return REMOTE_EMBEDDER_VALIDATION_TIMEOUT_MS
-}
+// RATIONALE: The OpenAI SDK applies the per-attempt timeout and retries internally.
+const policy = {
+  openai: undefined,
+  openrouter: undefined,
+  "openai-compatible": undefined,
+  kilo: undefined,
+  gemini: undefined,
+  mistral: undefined,
+  "vercel-ai-gateway": undefined,
+  ollama: {
+    timeout: OLLAMA_EMBEDDER_REQUEST_TIMEOUT_MS,
+    error: "Connection to embedding service failed (timeout)",
+  },
+  voyage: {
+    timeout: REMOTE_EMBEDDER_VALIDATION_TIMEOUT_MS,
+    error: "Connection failed. Please check the endpoint URL and network connectivity.",
+  },
+  bedrock: {
+    timeout: REMOTE_EMBEDDER_VALIDATION_TIMEOUT_MS,
+    error: "Connection failed. Please check the endpoint URL and network connectivity.",
+  },
+} satisfies Record<AvailableEmbedders, { timeout: number; error: string } | undefined>
 
 /**
  * Factory class responsible for creating and configuring code indexing service dependencies.
@@ -50,6 +75,7 @@ export class CodeIndexServiceFactory {
     private readonly cacheManager: CacheManager,
     private readonly cacheDirectory: string,
     private readonly onTelemetry?: IndexingTelemetryReporter,
+    private readonly embeddingTransport?: EmbeddingTransport,
   ) {}
 
   private getTelemetryMeta(): IndexingTelemetryMeta {
@@ -62,16 +88,34 @@ export class CodeIndexServiceFactory {
   }
 
   public createEmbedder(): IEmbedder {
+    const embedder = this.embedder()
+    const transport = this.embeddingTransport
+    if (!transport || !("beforeEmbedding" in transport)) return embedder
+    return {
+      get embedderInfo() {
+        return embedder.embedderInfo
+      },
+      async createEmbeddings(texts, model) {
+        await transport.beforeEmbedding()
+        return embedder.createEmbeddings(texts, model)
+      },
+      async validateConfiguration() {
+        await transport.beforeEmbedding()
+        return embedder.validateConfiguration()
+      },
+    }
+  }
+
+  private embedder(): IEmbedder {
     const config = this.configManager.getConfig()
     const provider = config.embedderProvider
 
     if (provider === "kilo") {
-      if (!config.kiloOptions?.apiKey) throw new Error("Kilo API key is required for embedding.")
-      if (!config.modelId) throw new Error("Kilo embedding model is required.")
+      const transport = this.embeddingTransport
+      const managed = transport && "managed" in transport ? transport.managed : undefined
       return new KiloEmbedder({
-        apiKey: config.kiloOptions.apiKey,
-        baseUrl: config.kiloOptions.baseUrl,
-        organizationId: config.kiloOptions.organizationId,
+        managed,
+        ...(!managed && config.kiloOptions),
         modelId: config.modelId,
         dimensions: config.modelDimension,
       })
@@ -90,6 +134,8 @@ export class CodeIndexServiceFactory {
         config.openAiCompatibleOptions.baseUrl,
         config.openAiCompatibleOptions.apiKey,
         config.modelId,
+        undefined,
+        { dimensions: config.modelDimension },
       )
     }
     if (provider === "gemini") {
@@ -128,26 +174,26 @@ export class CodeIndexServiceFactory {
   }
 
   public async validateEmbedder(embedder: IEmbedder): Promise<{ valid: boolean; error?: string }> {
-    const ms = timeout(embedder.embedderInfo.name)
+    const deadline = policy[embedder.embedderInfo.name]
     let timer: ReturnType<typeof setTimeout> | undefined
     const wait = embedder.validateConfiguration()
-    const fail = new Promise<{ valid: boolean; error?: string }>((resolve) => {
-      timer = setTimeout(
-        () =>
-          resolve({
-            valid: false,
-            error:
-              embedder.embedderInfo.name === "ollama"
-                ? "Connection to embedding service failed (timeout)"
-                : "Connection failed. Please check the endpoint URL and network connectivity.",
-          }),
-        ms,
-      )
-    })
+    const fail =
+      deadline === undefined
+        ? undefined
+        : new Promise<{ valid: boolean; error?: string }>((resolve) => {
+            timer = setTimeout(
+              () =>
+                resolve({
+                  valid: false,
+                  error: deadline.error,
+                }),
+              deadline.timeout,
+            )
+          })
 
     try {
       log.info("validating embedder", { provider: embedder.embedderInfo.name })
-      const result = await Promise.race([wait, fail])
+      const result = fail ? await Promise.race([wait, fail]) : await wait
       if (result.valid) {
         log.info("embedder validation succeeded", { provider: embedder.embedderInfo.name })
       }
@@ -159,6 +205,7 @@ export class CodeIndexServiceFactory {
       }
       return result
     } catch (err) {
+      if (err instanceof EmbeddingProblem) throw err
       log.error("embedder validation failed", { err })
       return {
         valid: false,
@@ -208,7 +255,7 @@ export class CodeIndexServiceFactory {
     embedder: IEmbedder,
     vectorStore: IVectorStore,
     parser: ICodeParser,
-    ignoreInstance: Ignore,
+    ignoreInstance: IgnoreMatcher,
   ): DirectoryScanner {
     const config = this.configManager.getConfig()
     const meta = this.getTelemetryMeta()
@@ -222,6 +269,7 @@ export class CodeIndexServiceFactory {
       config.scannerMaxBatchRetries,
       this.onTelemetry,
       meta,
+      config.fileExtensions,
     )
   }
 
@@ -229,7 +277,8 @@ export class CodeIndexServiceFactory {
     embedder: IEmbedder,
     vectorStore: IVectorStore,
     cacheManager: CacheManager,
-    ignoreInstance: Ignore,
+    ignoreInstance: IgnoreMatcher,
+    parser: ICodeParser,
   ): IFileWatcher {
     const config = this.configManager.getConfig()
     const meta = this.getTelemetryMeta()
@@ -243,12 +292,14 @@ export class CodeIndexServiceFactory {
       config.scannerMaxBatchRetries,
       this.onTelemetry,
       meta,
+      config.fileExtensions,
+      parser,
     )
   }
 
   public createServices(
     cacheManager: CacheManager,
-    ignoreInstance: Ignore,
+    ignoreInstance: IgnoreMatcher,
   ): {
     embedder: IEmbedder
     vectorStore: IVectorStore
@@ -271,9 +322,9 @@ export class CodeIndexServiceFactory {
 
     const embedder = this.createEmbedder()
     const vectorStore = this.createVectorStore()
-    const parser = codeParser
+    const parser = new CodeParser(config.fileExtensions)
     const scanner = this.createDirectoryScanner(embedder, vectorStore, parser, ignoreInstance)
-    const fileWatcher = this.createFileWatcher(embedder, vectorStore, cacheManager, ignoreInstance)
+    const fileWatcher = this.createFileWatcher(embedder, vectorStore, cacheManager, ignoreInstance, parser)
 
     log.info("indexing services created", {
       workspacePath: this.workspacePath,

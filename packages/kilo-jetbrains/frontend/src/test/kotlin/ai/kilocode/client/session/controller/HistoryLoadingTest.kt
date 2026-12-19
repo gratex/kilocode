@@ -3,17 +3,22 @@ package ai.kilocode.client.session.controller
 import ai.kilocode.client.session.model.SessionModelEvent
 import ai.kilocode.rpc.dto.AgentDto
 import ai.kilocode.rpc.dto.ConfigDto
+import ai.kilocode.rpc.dto.DiffFileDto
 import ai.kilocode.rpc.dto.KiloAppStateDto
 import ai.kilocode.rpc.dto.KiloAppStatusDto
+import ai.kilocode.rpc.dto.MessageSummaryDto
 import ai.kilocode.rpc.dto.MessageTimeDto
 import ai.kilocode.rpc.dto.MessageWithPartsDto
 import ai.kilocode.rpc.dto.ModelDto
 import ai.kilocode.rpc.dto.ProviderDto
+import kotlinx.coroutines.CompletableDeferred
 
 class HistoryLoadingTest : SessionControllerTestBase() {
 
     fun `test existing session loads history on init`() {
-        val m = msg("msg1", "ses_test", "user")
+        val m = msg("msg1", "ses_test", "user").copy(
+            summary = MessageSummaryDto(listOf(DiffFileDto("src/A.kt", 2, 1, "@@ patch"))),
+        )
         val part = part("prt1", "ses_test", "msg1", "text", text = "hello")
         rpc.history.add(MessageWithPartsDto(m, listOf(part)))
 
@@ -30,6 +35,7 @@ class HistoryLoadingTest : SessionControllerTestBase() {
             """,
             c,
         )
+        assertEquals("src/A.kt", c.model.message("msg1")?.info?.summary?.diffs?.single()?.file)
     }
 
     fun `test non-empty history shows messages view`() {
@@ -59,7 +65,7 @@ class HistoryLoadingTest : SessionControllerTestBase() {
         )
     }
 
-    fun `test empty explicit session history shows messages view`() {
+    fun `test empty explicit session history shows empty view`() {
         rpc.recent.add(session("ses_recent"))
 
         val c = controller("ses_test")
@@ -71,17 +77,38 @@ class HistoryLoadingTest : SessionControllerTestBase() {
         assertModelEvents("HistoryLoaded", modelEvents)
         assertControllerEvents("""
             AccountOverlayChanged hide
+            AccountOverlayChanged show loggedIn=false
             AppChanged
             WorkspaceChanged
             ViewChanged progress
-            ViewChanged session
+            ViewChanged empty
         """, events)
         assertSession(
             """
             [app: DISCONNECTED] [workspace: PENDING]
             """,
             c,
+            show = false,
         )
+    }
+
+    fun `test prompt during history load keeps the session view`() {
+        val gate = CompletableDeferred<Unit>()
+        rpc.historyGate = gate
+
+        val c = controller("ses_test")
+        val events = collect(c)
+        edt { c.prompt("hello") }
+        gate.complete(Unit)
+        flush()
+
+        assertControllerEvents("""
+            AccountOverlayChanged hide
+            AppChanged
+            WorkspaceChanged
+            ViewChanged progress
+            ViewChanged session
+        """, events)
     }
 
     fun `test loaded history derives agent from latest message`() {
@@ -96,8 +123,8 @@ class HistoryLoadingTest : SessionControllerTestBase() {
         assertEquals("code", c.model.agent)
     }
 
-    fun `test loaded history derives model from latest user message`() {
-        appRpc.state.value = KiloAppStateDto(KiloAppStatusDto.READY, config = ConfigDto(model = "kilo/gpt-5"))
+    fun `test reopened OpenAI chat sends the next prompt to OpenAI instead of the Gateway default`() {
+        appRpc.state.value = KiloAppStateDto(KiloAppStatusDto.READY, config = ConfigDto(model = "kilo/openai/gpt-5"))
         projectRpc.state.value = workspaceReady(
             agents = agents(),
             default = "plan",
@@ -105,21 +132,21 @@ class HistoryLoadingTest : SessionControllerTestBase() {
                 ProviderDto(
                     id = "kilo",
                     name = "Kilo",
-                    models = mapOf("gpt-5" to ModelDto(id = "gpt-5", name = "GPT-5")),
+                    models = mapOf("openai/gpt-5" to ModelDto(id = "openai/gpt-5", name = "GPT-5")),
                 ),
                 ProviderDto(
-                    id = "anthropic",
-                    name = "Anthropic",
-                    models = mapOf("claude" to ModelDto(id = "claude", name = "Claude")),
+                    id = "openai",
+                    name = "OpenAI",
+                    models = mapOf("gpt-5" to ModelDto(id = "gpt-5", name = "GPT-5")),
                 ),
             ),
-            connected = listOf("kilo", "anthropic"),
-            defaults = mapOf("plan" to "kilo/gpt-5", "code" to "kilo/gpt-5"),
+            connected = listOf("kilo", "openai"),
+            defaults = mapOf("plan" to "kilo/openai/gpt-5", "code" to "kilo/openai/gpt-5"),
         )
         rpc.history.add(MessageWithPartsDto(msg("msg1", "ses_test", "user").copy(
             agent = "code",
-            providerID = "anthropic",
-            modelID = "claude",
+            providerID = "openai",
+            modelID = "gpt-5",
             time = MessageTimeDto(1.0),
         ), emptyList()))
 
@@ -127,8 +154,15 @@ class HistoryLoadingTest : SessionControllerTestBase() {
         flush()
 
         assertEquals("code", c.model.agent)
-        assertEquals("anthropic/claude", c.model.model)
+        assertEquals("openai/gpt-5", c.model.model)
         assertFalse(c.model.modelOverride)
+
+        edt { c.prompt("continue") }
+        flush()
+
+        val prompt = rpc.prompts.single().third
+        assertEquals("openai", prompt.providerID)
+        assertEquals("gpt-5", prompt.modelID)
     }
 
     fun `test empty loaded history keeps workspace default agent`() {

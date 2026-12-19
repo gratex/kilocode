@@ -5,23 +5,45 @@ description: "Add and manage team members in Kilo Code"
 
 # Managing Your Team
 
-Every person on the team is an _Owner_ or a _Member_.
+Team roles are _Owner_, _Admin_, _Billing Manager_, and _Member_.
 
-Owners have full administrative oversight including billing, seat allocation, and model/provider selection.
+| Role | Permissions |
+|---|---|
+| **Owner** | Full administrative and billing oversight, including seat allocation and provider/model selection. Only Owners can grant the Owner role or manage another Owner's membership or pending Owner invitations. |
+| **Admin** | Full organization and billing management authority, matching Owners except that Admins cannot grant the Owner role or manage Owners or pending Owner invitations. |
+| **Billing Manager** | Manages billing, invites Members only, and assigns parent-organization members to child teams. Cannot invite elevated roles, change roles, remove members, or revoke or resend invitations. |
+| **Member** | Standard usage access to the Kilo Code extension and team usage data in the [usage dashboard](/docs/collaborate/teams/analytics). |
 
-Only Owners can conduct team management activities.
+## Seat Capacity
 
-Members can use the Kilo Code extension and see data on the team's usage in the [usage dashboard](/docs/collaborate/teams/analytics).
+Seat limits depend on the member's role:
+
+- Active human members and unexpired pending invitations in the **Owner**, **Admin**, or **Member** roles each consume a seat. Bot and service-account users do not consume seats.
+- **Billing Managers** do not consume a seat, whether active or invited.
+- On plans that enforce seat capacity (Teams with seat requirements enabled; Enterprise invitations are not seat-gated), inviting a seat-consuming role or changing a Billing Manager to a seat-consuming role requires an available seat.
+- Owners and Admins can still invite Billing Managers even when all paid seats are in use.
+- Removing a seat-consuming member frees their seat immediately.
 
 ## Adding Team Members
 
 1. **Navigate to Organization Tab** in your profile page and click on the team you want to manage
 2. **Click "Invite Member"** button
 3. **Enter the team member's email address**
-4. **Select initial role** (Member or Owner)
+4. **Select an initial role** from the available options
 5. Click **Send Invitation**
 
 {% image src="/docs/img/team-management/invite-member.png" alt="invite-member" width="619" caption="invite-member" /%}
+
+### SSO-Enforced Organizations
+
+When an organization requires [Single Sign-On (SSO)](/docs/collaborate/enterprise/sso), invitations and membership follow additional domain-closed rules:
+
+- **Domain-restricted invitations**: You can invite only email addresses in the organization's effective SSO email domains. Invitations to external domains are rejected, and invitees cannot accept an invitation from an email address outside those domains.
+- **SSO acceptance required**: Same-domain invitations must be accepted through the organization's SSO provider using the invited email address.
+- **Fail-closed acceptance**: Acceptance checks the current effective SSO policy. It fails if SSO is no longer required, the SSO authority changes, or the invitee's domain no longer matches.
+- **Sub-organization invitations**: Inviting a member to a sub-organization requires that the inviter is a current human member of the live parent organization, both when the invitation is created and when it is accepted.
+- **Pending invitations**: Ordinary pending invitations become unusable once SSO is required for the organization.
+- **Enablement and domain changes**: You cannot enable SSO, narrow the SSO domains, or attach a sub-organization to an SSO-enforced parent while existing non-bot human members fall outside the resulting SSO domains. Adding an SSO domain to an organization that already enforces SSO remains allowed.
 
 ## Removing Team Members
 
@@ -37,11 +59,17 @@ When team members leave:
 
 Promote or demote team members as needed:
 
-1. **Locate team member** in Organization tab
-2. **Click role dropdown** next to their name
-3. **Select new role** (Member, Owner)
-4. **Confirm change**
-5. **Member receives email notification**
+1. **Locate team member** in the Organization tab
+2. **Open edit mode** for the active member
+3. **Select a new role** from the role dropdown
+
+The change applies immediately. There is no confirmation dialog and no email notification.
+
+Role changes have these constraints:
+
+- You cannot change your own role.
+- Admins cannot modify Owners or assign the Owner role.
+- Changing a Billing Manager to a seat-consuming role requires an available seat when seat capacity is enforced.
 
 ### Viewing Team Status
 

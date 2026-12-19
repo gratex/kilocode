@@ -1,9 +1,12 @@
 import { fetchBalance, fetchProfile } from "../api/profile.js"
+import { fetchKiloPassState } from "../api/kilo-pass.js"
 import { fetchKilocodeNotifications } from "../api/notifications.js"
 import { clearModesCache } from "../api/modes.js"
-import { HEADER_ORGANIZATIONID, KILO_API_BASE, KILO_CHAT_URL, KILO_EVENT_SERVICE_URL } from "../api/constants.js"
-import type { KilocodeBalance, KilocodeProfile } from "../types.js"
+import { KILO_API_BASE } from "../api/constants.js"
+import type { KilocodeBalance, KilocodeProfile, KiloPassState } from "../types.js"
 import { buildKiloHeaders } from "../headers.js"
+import { z } from "zod"
+import { CloudSessionReadError, decodeCloudSessionResult } from "../cloud-sessions.js"
 
 export type KiloAuth =
   | { type: "api"; key: string }
@@ -13,14 +16,8 @@ export type KiloAuth =
 export interface KiloProfileResult {
   profile: KilocodeProfile
   balance: KilocodeBalance | null
+  kiloPass: KiloPassState | null
   currentOrgId: string | null
-}
-
-export interface ClawChatCredentials {
-  token: string
-  expiresAt: string
-  kiloChatUrl: string
-  eventServiceUrl: string
 }
 
 export interface AuthStore {
@@ -67,11 +64,12 @@ export async function getProfile(auth: AuthStore): Promise<KiloProfileResult> {
   if (!info || info.type !== "oauth") throw new UnauthorizedError("Not authenticated with Kilo Gateway")
 
   const currentOrgId = info.accountId ?? null
-  const [profile, balance] = await Promise.all([
+  const [profile, balance, kiloPass] = await Promise.all([
     fetchProfile(info.access),
     fetchBalance(info.access, currentOrgId ?? undefined),
+    fetchKiloPassState(info.access),
   ])
-  return { profile, balance, currentOrgId }
+  return { profile, balance, kiloPass, currentOrgId }
 }
 
 export async function getNotifications(auth: AuthStore) {
@@ -103,35 +101,35 @@ export async function setOrganization(deps: OrganizationDeps, organizationId: st
   return true
 }
 
-export async function getClawStatus(auth: AuthStore) {
-  const info = await auth.get("kilo")
-  const token = getToken(info)
-  if (!token) throw new UnauthorizedError("No valid token found")
+const postgresTimestamp = /^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})(?::?(\d{2}))?$/
+const date = z.union([z.string(), z.number().finite()])
+  .transform((value) => {
+    if (typeof value === "number") return new Date(value).toJSON()
+    return value.replace(postgresTimestamp, (_match, day: string, time: string, hours: string, minutes = "00") =>
+      `${day}T${time}${hours === "+00" && minutes === "00" ? "Z" : `${hours}:${minutes}`}`,
+    )
+  })
+  .pipe(z.iso.datetime({ offset: true }))
+const cloudSessionsPage = z.object({
+  cliSessions: z.array(z.object({
+    session_id: z.string().min(1),
+    title: z.string().nullish().transform((value) => value ?? null),
+    created_at: date,
+    updated_at: date,
+    version: z.number().int().nullish().transform((value) => value ?? 0),
+  })),
+  // The cursor is opaque: it is sent back to the receiver exactly as received.
+  nextCursor: z
+    .string()
+    .min(1)
+    .nullish()
+    .transform((value) => value ?? null),
+})
 
-  const headers: Record<string, string> = {
-    Authorization: `Bearer ${token}`,
-    "Content-Type": "application/json",
-  }
-  const org = getOrganizationId(info)
-  if (org) headers[HEADER_ORGANIZATIONID] = org
-
-  const response = await fetch(`${KILO_API_BASE}/api/kiloclaw/status`, { headers })
-  if (!response.ok) throw new GatewayError(await response.text(), response.status)
-  return response.json()
-}
-
-export async function getClawChatCredentials(auth: AuthStore): Promise<ClawChatCredentials> {
-  const info = await auth.get("kilo")
-  const token = getToken(info)
-  if (!token) throw new UnauthorizedError("No valid token found")
-
-  const expires = info?.type === "oauth" ? info.expires : Date.now() + 365 * 24 * 60 * 60 * 1000
-  return {
-    token,
-    expiresAt: new Date(expires).toISOString(),
-    kiloChatUrl: KILO_CHAT_URL,
-    eventServiceUrl: KILO_EVENT_SERVICE_URL,
-  }
+export function normalizeCloudSessions(input: unknown) {
+  const page = cloudSessionsPage.safeParse(input)
+  if (!page.success) throw new CloudSessionReadError(422)
+  return page.data
 }
 
 export async function getCloudSessions(token: string, input: CloudSessionsInput) {
@@ -153,38 +151,11 @@ export async function getCloudSessions(token: string, input: CloudSessionsInput)
     },
   })
 
-  if (!response.ok) {
-    const text = await response.text()
-    console.error("[Kilo Gateway] cloud-sessions: tRPC request failed", {
-      status: response.status,
-      body: text.slice(0, 500),
-    })
-    throw new GatewayError(`Cloud sessions fetch failed: ${response.status}`, response.status)
+  const data: unknown = await response.json().catch(() => undefined)
+  try {
+    return normalizeCloudSessions(decodeCloudSessionResult({ status: response.status, data }))
+  } catch (error) {
+    if (error instanceof CloudSessionReadError) throw new GatewayError(error.message, error.status)
+    throw error
   }
-
-  const raw = await response.text()
-  const json = JSON.parse(raw)
-  const data = Array.isArray(json) ? json[0]?.result?.data : null
-  const result = data?.json ?? data
-  if (!result) return { cliSessions: [], nextCursor: null }
-
-  const cliSessions = (result.cliSessions ?? []).map((item: any) => ({
-    session_id: item.session_id,
-    title: item.title ?? null,
-    created_at:
-      typeof item.created_at === "string"
-        ? item.created_at
-        : item.created_at
-          ? new Date(item.created_at).toISOString()
-          : new Date().toISOString(),
-    updated_at:
-      typeof item.updated_at === "string"
-        ? item.updated_at
-        : item.updated_at
-          ? new Date(item.updated_at).toISOString()
-          : new Date().toISOString(),
-    version: item.version ?? 0,
-  }))
-
-  return { cliSessions, nextCursor: result.nextCursor ?? null }
 }
